@@ -1,0 +1,954 @@
+#!/bin/sh
+# iStoreOS + PassWall2 with sing-box 1.14 or later.
+# Run with --help for portable setup and optional overrides.
+
+set -eu
+umask 077
+
+usage() {
+    cat <<EOF
+Usage: sh $0 [--tailnet | --target MAGICDNS_FQDN] [--check | --list]
+
+By default, enable MagicDNS and TCP/UDP forwarding for the whole Tailnet.
+On a new router, authorize Tailscale when prompted.
+The LAN device, IPv4 address, subnet and PassWall2 sing-box are detected.
+Use --target to configure access to one peer on a router without a Tailnet gateway.
+--check validates the candidate configuration without applying it.
+--list checks Tailscale authorization and lists discovered peers.
+--tailnet enables automatic MagicDNS and TCP/UDP forwarding for the whole Tailnet.
+
+Optional environment overrides:
+  LAN_NETWORK   OpenWrt logical network (default: lan)
+  LAN_IF        LAN device
+  ROUTER_IP     Router IPv4 address
+  LAN_CIDR      LAN IPv4 subnet
+  TARGET_HOST   Target MagicDNS FQDN (also configurable with --target)
+  VIRTUAL_IP    LAN-side virtual IPv4 address
+  NODE_NAME     Name to use when registering a new Tailnet node
+  SING_BOX_BIN  Persistent path to the installed sing-box executable
+  HTTP_PORT     Dedicated local redirect listener (default: 18080)
+  HTTPS_PORT    Dedicated local TLS forwarding listener (default: 18443)
+  AUTH_WAIT     Seconds to wait for first-time authorization (default: 120)
+  TAILNET_POOL  Private /24 for Tailnet name mappings (default: 10.255.240.0/24)
+  TAILNET_DNS_PORT  Local split-DNS listener (default: 10535)
+EOF
+}
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+check_only=0
+list_only=0
+gateway=0
+explicit_target=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --target)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die '--target requires a MagicDNS FQDN.'
+            TARGET_HOST=$2
+            explicit_target=1
+            shift
+            ;;
+        --check) check_only=1 ;;
+        --list) list_only=1 ;;
+        --tailnet) gateway=1 ;;
+        --help|-h) usage; exit 0 ;;
+        *) usage >&2; die "Unknown option: $1" ;;
+    esac
+    shift
+done
+[ "$((check_only + list_only))" -le 1 ] || die 'Use either --check or --list.'
+
+LAN_NETWORK=${LAN_NETWORK:-lan}
+AUTH_WAIT=${AUTH_WAIT:-120}
+
+base=/etc/sing-box-tailscale
+init=/etc/init.d/sing-box-tailscale
+state=$base/state
+pw=/tmp/etc/passwall2
+dhcp=/etc/config/dhcp
+section=dhcp.istoreos_tailnet_http
+table=istoreos_tailnet_http
+gateway_mark=0x54534c4e
+gateway_table=218
+gateway_priority=998
+
+ipv4() {
+    printf '%s\n' "$1" | awk -F. '
+        NR != 1 || NF != 4 { exit 1 }
+        { for (i=1;i<=4;i++) if ($i !~ /^(0|[1-9][0-9]*)$/ || $i>255) exit 1 }
+    '
+}
+
+network_cidr() {
+    printf '%s\n' "$1" | awk -F '[./]' '
+        NF!=5 { exit 1 }
+        {
+            bits=$5
+            for (i=1; i<=4; i++) {
+                kept = bits >= 8 ? 8 : bits
+                size = 2^(8-kept)
+                octet[i] = int($i/size)*size
+                bits -= kept
+            }
+            printf "%d.%d.%d.%d/%d\n", octet[1], octet[2], octet[3], octet[4], $5
+        }
+    '
+}
+
+existing_setting() {
+    [ -f "$base/config.json" ] || return 0
+    jsonfilter -i "$base/config.json" -e "$1" 2>/dev/null || true
+}
+
+stored_suffix=$(existing_setting '@.dns.rules[0].domain_suffix[0]')
+if [ -n "$stored_suffix" ]; then gateway=1; fi
+if [ "$gateway" -eq 1 ] && [ "$explicit_target" -eq 1 ]; then
+    die 'Tailnet gateway mode discovers its DNS suffix. Omit --target.'
+fi
+if [ "$explicit_target" -eq 0 ] && [ -z "${TARGET_HOST:-}" ]; then
+    gateway=1
+fi
+
+[ "$(id -u)" = 0 ] || die 'Run this script as root on iStoreOS.'
+[ -x /etc/init.d/passwall2 ] || die 'PassWall2 is required.'
+for cmd in uci ubus nft ip netstat curl nslookup dnsmasq readlink jsonfilter; do
+    command -v "$cmd" >/dev/null || die "Missing command: $cmd"
+done
+case "$LAN_NETWORK" in ''|*[!a-zA-Z0-9_-]*) die 'Invalid LAN_NETWORK.' ;; esac
+lan_status=$(ubus call "network.interface.$LAN_NETWORK" status 2>/dev/null || true)
+detected_if=$(printf '%s' "$lan_status" | jsonfilter -e '@.l3_device' 2>/dev/null || true)
+LAN_IF=${LAN_IF:-$detected_if}
+if [ -z "$LAN_IF" ]; then
+    LAN_IF=$(uci -q get "network.$LAN_NETWORK.device" || true)
+fi
+case "$LAN_IF" in ''|*[!a-zA-Z0-9_.-]*) die 'LAN device was not detected. Set LAN_NETWORK or LAN_IF.' ;; esac
+lan_addresses=$(ip -o -4 addr show dev "$LAN_IF" scope global | awk '$3 == "inet" {print $4}')
+if [ -z "${ROUTER_IP:-}" ]; then
+    if [ "$LAN_IF" = "$detected_if" ]; then
+        ROUTER_IP=$(printf '%s' "$lan_status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || true)
+    fi
+    if [ -z "${ROUTER_IP:-}" ]; then
+        ROUTER_IP=$(printf '%s\n' "$lan_addresses" | awk -F/ 'NR == 1 { print $1 }')
+    fi
+fi
+ipv4 "$ROUTER_IP" || die 'LAN IPv4 address was not detected. Set ROUTER_IP.'
+interface_cidr=$(printf '%s\n' "$lan_addresses" | awk -F/ -v address="$ROUTER_IP" '$1 == address {print; exit}')
+[ -n "$interface_cidr" ] || die "$ROUTER_IP is not configured on $LAN_IF."
+LAN_CIDR=${LAN_CIDR:-$(network_cidr "$interface_cidr")}
+case "$LAN_CIDR" in
+    *[!0-9./]*|*/*/*|[^0-9]*|*/) die 'Invalid LAN CIDR.' ;;
+    */*) ipv4 "${LAN_CIDR%/*}" && [ "${LAN_CIDR#*/}" -le 32 ] || die 'Invalid LAN CIDR.' ;;
+    *) die 'LAN_CIDR must include the prefix length.' ;;
+esac
+if [ -z "${TARGET_HOST:-}" ]; then
+    TARGET_HOST=$(uci -q get "$section.name" || true)
+    if [ -z "$TARGET_HOST" ]; then
+        TARGET_HOST=$(existing_setting '@.inbounds[0].override_address')
+    fi
+fi
+if [ -z "${NODE_NAME:-}" ]; then
+    NODE_NAME=$(existing_setting '@.endpoints[0].hostname')
+    if [ -z "$NODE_NAME" ]; then
+        mac_suffix=$(awk -F: 'NF == 6 { print $4 $5 $6 }' "/sys/class/net/$LAN_IF/address")
+        : "${mac_suffix:=$(printf '%s' "$ROUTER_IP" | tr -d .)}"
+        NODE_NAME=istoreos-sbox-$mac_suffix
+    fi
+fi
+case "$NODE_NAME" in ''|*[!a-zA-Z0-9-]*) die 'Invalid NODE_NAME.' ;; esac
+valid_target() {
+    case "$1" in
+        *[!a-z0-9.-]*|.*|*..*|*.) return 1 ;;
+        *.ts.net) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+case "$AUTH_WAIT" in ''|*[!0-9]*) die 'AUTH_WAIT must be seconds.' ;; esac
+[ "$AUTH_WAIT" -le 900 ] || die 'AUTH_WAIT must be at most 900 seconds.'
+
+port_valid() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+}
+HTTP_PORT=${HTTP_PORT:-}
+if [ -z "$HTTP_PORT" ] && [ -f "$init" ]; then
+    HTTP_PORT=$(sed -nE '/procd_set_param command .*uhttpd/s/.*-p .+:([0-9]+).*/\1/p' "$init")
+fi
+HTTP_PORT=${HTTP_PORT:-18080}
+HTTPS_PORT=${HTTPS_PORT:-$(existing_setting '@.inbounds[0].listen_port')}
+HTTPS_PORT=${HTTPS_PORT:-18443}
+TAILNET_DNS_PORT=${TAILNET_DNS_PORT:-$(existing_setting '@.inbounds[1].listen_port')}
+TAILNET_DNS_PORT=${TAILNET_DNS_PORT:-10535}
+port_valid "$HTTP_PORT" && port_valid "$HTTPS_PORT" && [ "$HTTP_PORT" -ne "$HTTPS_PORT" ] ||
+    die 'HTTP_PORT and HTTPS_PORT must be distinct unprivileged TCP ports.'
+
+bin=${SING_BOX_BIN:-}
+if [ -z "$bin" ]; then
+    configured_bin=$(uci -q get 'passwall2.@global_app[0].sing_box_file' || true)
+    for candidate in "$pw/bin/sing-box" "$configured_bin" "$(command -v sing-box || true)"; do
+        if [ -x "$candidate" ]; then
+            bin=$candidate
+            break
+        fi
+    done
+fi
+[ -n "$bin" ] || die 'No installed PassWall2 sing-box binary was found.'
+bin=$(readlink -f "$bin") || die 'Cannot locate the sing-box binary.'
+case "$bin" in /*[!a-zA-Z0-9/_.-]*|/tmp/*|/var/run/*) die 'Set SING_BOX_BIN to a persistent binary path.' ;; esac
+[ -x "$bin" ] || die "Cannot execute sing-box at $bin."
+program=${bin##*/}
+"$bin" version | grep -qw with_tailscale || die 'This sing-box build lacks with_tailscale.'
+[ -x /usr/sbin/uhttpd ] || die 'Missing /usr/sbin/uhttpd.'
+run_user=sing-box
+if ! id "$run_user" >/dev/null 2>&1; then run_user=nobody; fi
+run_group=$(id -gn "$run_user") || die 'No unprivileged service account is available.'
+if [ -d "$state" ] && [ "$(stat -c %u "$state")" != "$(id -u "$run_user")" ]; then
+    die "Existing Tailscale state is not owned by $run_user."
+fi
+
+passwall_nft=0
+if nft list table inet passwall2 >/dev/null 2>&1; then
+    passwall_nft=1
+fi
+virtual_ip_available() {
+    ipv4 "$1" || return 1
+    case "$1" in
+        10.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|192.168.*) ;;
+        *) return 1 ;;
+    esac
+    route=$(ip -4 route get fibmatch "$1" 2>/dev/null) || return 1
+    case "$route" in 'default via '*) ;; *) return 1 ;; esac
+    if [ "$passwall_nft" -eq 1 ]; then
+        nft get element inet passwall2 psw2_direct "{ $1 }" >/dev/null 2>&1 || return 1
+    fi
+}
+if [ -z "${VIRTUAL_IP:-}" ]; then
+    VIRTUAL_IP=$(uci -q get "$section.ip" || true)
+fi
+if [ -z "$VIRTUAL_IP" ]; then
+    for address in 10.255.254.254 172.31.255.254 192.168.254.254; do
+        if virtual_ip_available "$address"; then VIRTUAL_IP=$address; break; fi
+    done
+fi
+virtual_ip_available "$VIRTUAL_IP" ||
+    die 'No compatible virtual IPv4 address found. Set VIRTUAL_IP to an unused private IPv4 address outside your routed networks.'
+lock=/var/lock/istoreos-tailnet-web.lock
+mkdir "$lock" 2>/dev/null || die "Another installation is running, or $lock needs inspection."
+work=
+snapshot=
+dns_changed=0
+service_changed=0
+old_running=0
+old_enabled=0
+keep_service=0
+bootstrap_running=0
+bootstrap_resume=0
+
+worker_start() {
+    "$1" -C "$2" -x "$3"
+}
+
+worker_has_config() {
+    [ -r "/proc/$1/cmdline" ] &&
+        tr '\000' '\n' 2>/dev/null <"/proc/$1/cmdline" | grep -Fxq "$2"
+}
+
+worker_restart() {
+    worker_bin=$1
+    worker_file=$2
+    pid_file=$3
+    if [ -s "$pid_file" ]; then
+        worker_pid=$(cat "$pid_file")
+        case "$worker_pid" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$worker_pid" -gt 1 ] || return 1
+        if kill -0 "$worker_pid" 2>/dev/null; then
+            worker_has_config "$worker_pid" "$worker_file" || return 1
+            kill -TERM "$worker_pid" || return 1
+            attempts=0
+            while worker_has_config "$worker_pid" "$worker_file"; do
+                [ "$attempts" -lt 5 ] || return 1
+                sleep 1
+                attempts=$((attempts + 1))
+            done
+        fi
+    fi
+    worker_start "$worker_bin" "$worker_file" "$pid_file"
+}
+
+restore_file() {
+    if [ -f "$1" ]; then cp -p "$1" "$2"; else rm -f "$2"; fi
+}
+
+close_bootstrap() {
+    if [ "$bootstrap_running" -eq 1 ]; then
+        "$work/istoreos-tailnet-bootstrap" stop >/dev/null 2>&1 || return 1
+        bootstrap_running=0
+    fi
+    if [ "$bootstrap_resume" -eq 1 ]; then
+        "$init" start || return 1
+        bootstrap_resume=0
+    fi
+}
+
+cleanup() {
+    result=$?
+    trap - EXIT HUP INT TERM
+    set +e
+    recovery=0
+    if ! close_bootstrap; then
+        printf '%s\n' 'Could not restore the Tailscale service after discovery.' >&2
+        result=1
+    fi
+    if [ "$result" -ne 0 ] && [ "$keep_service" -eq 0 ] && [ -n "$snapshot" ]; then
+        if [ "$dns_changed" -eq 1 ]; then
+            uci revert dhcp
+            cp -p "$snapshot/dhcp" "$dhcp" || recovery=1
+            /etc/init.d/dnsmasq reload || recovery=1
+            while read -r conf pidfile binary name port; do
+                [ -f "$snapshot/$name.changed" ] || continue
+                cp -p "$snapshot/$name.dnsmasq" "$conf" || recovery=1
+                worker_restart "$binary" "$conf" "$pidfile" || recovery=1
+            done <"$snapshot/workers"
+        fi
+        if [ "$service_changed" -eq 1 ]; then
+            "$init" stop >/dev/null 2>&1
+            nft destroy table inet "$table" || recovery=1
+            "$init" disable >/dev/null 2>&1
+            restore_file "$snapshot/config.json" "$base/config.json" || recovery=1
+            restore_file "$snapshot/istoreos-web.nft" "$base/istoreos-web.nft" || recovery=1
+            restore_file "$snapshot/capabilities.json" "$base/capabilities.json" || recovery=1
+            restore_file "$snapshot/index.cgi" "$base/redirect/index.cgi" || recovery=1
+            restore_file "$snapshot/service.init" "$init" || recovery=1
+            if [ "$old_running" -eq 1 ]; then "$init" start || recovery=1; fi
+            if [ "$old_enabled" -eq 1 ]; then "$init" enable || recovery=1; fi
+        fi
+        if [ "$recovery" -eq 0 ]; then
+            printf 'Configuration rolled back. Backup: %s\n' "$snapshot" >&2
+        else
+            printf 'Rollback needs attention. Backup: %s\n' "$snapshot" >&2
+        fi
+    fi
+    if [ -n "$work" ]; then
+        rm -f "$work"/config.json "$work"/rules.nft "$work"/init "$work"/index.cgi "$work"/dns-record.conf "$work"/workers \
+            "$work"/bootstrap.json "$work"/istoreos-tailnet-bootstrap "$work"/peers "$work"/online "$work"/peer-status \
+            "$work"/capabilities.json
+        rmdir "$work"
+    fi
+    rmdir "$lock"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+if [ "$list_only" -eq 0 ]; then
+    if [ -e "$base/site-route-backup" ] || [ -L "$base/site-route-backup" ]; then
+        die 'Save the list with istoreos-tailnet-site-route.sh --show, then run that script with --rollback first.'
+    fi
+    if [ -e "$base/native-access-backup" ] || [ -L "$base/native-access-backup" ] ||
+       [ -e "$base/remote-access-backup.json" ] || [ -L "$base/remote-access-backup.json" ]; then
+        die 'Remote access is installed. Roll it back with the matching remote script before reinstalling the gateway.'
+    fi
+fi
+work=$(mktemp -d)
+
+if [ -f "$base/config.json" ]; then
+    grep -Fq "$state" "$base/config.json" || die 'The dedicated service has an unfamiliar configuration.'
+    tags=$(existing_setting '@.endpoints[*].tag')
+    [ "$tags" = ts-ep ] || die 'The existing configuration contains unrelated endpoints.'
+    tags=$(existing_setting '@.inbounds[*].tag')
+    case "$tags" in
+        ''|istoreos-https-in|'tailnet-transparent
+tailnet-dns') ;;
+        *) die 'The existing configuration contains unrelated inbounds.' ;;
+    esac
+fi
+
+ensure_state() {
+    if [ ! -d "$state" ]; then
+        mkdir -p "$base"
+        chmod 0755 "$base"
+        mkdir -m 0700 "$state"
+        chown "$run_user:$run_group" "$state"
+    fi
+}
+
+login_url_for_config() {
+    for pid in $(pidof "$program"); do
+        if tr '\000' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -Fxq "$1"; then
+            logread | grep -F "$program[$pid]" | grep -F 'Waiting for authentication:' | tail -n 1 |
+                sed -nE 's/.*(https:\/\/login\.tailscale\.com\/[A-Za-z0-9/_-]+).*/\1/p'
+            return
+        fi
+    done
+}
+
+discover_peers() {
+    for cmd in hexdump timeout logread; do
+        command -v "$cmd" >/dev/null || die "Missing command for peer discovery: $cmd"
+    done
+    api_port=
+    for candidate in 49273 49274 49275 49276 49277; do
+        if [ "$candidate" -eq "$HTTP_PORT" ] || [ "$candidate" -eq "$HTTPS_PORT" ]; then continue; fi
+        if ! netstat -lnt | grep -q ":$candidate "; then api_port=$candidate; break; fi
+    done
+    [ -n "$api_port" ] || die 'No local port is available for Tailscale discovery.'
+    api_secret=$(hexdump -n 32 -e '32/1 "%02x"' /dev/urandom)
+    [ "${#api_secret}" -eq 64 ] || die 'Could not generate the local API secret.'
+    cat >"$work/bootstrap.json" <<EOF
+{
+  "log": {"level": "info"},
+  "endpoints": [{
+    "type": "tailscale", "tag": "ts-ep", "hostname": "$NODE_NAME",
+    "state_directory": "$state", "taildrop_directory": "$state/Taildrop",
+    "system_interface": false
+  }],
+  "services": [{
+    "type": "api", "listen": "127.0.0.1", "listen_port": $api_port,
+    "secret": "$api_secret", "dashboard": false
+  }]
+}
+EOF
+    "$bin" check -c "$work/bootstrap.json"
+    if [ "$check_only" -eq 1 ]; then
+        printf 'Discovery configuration checks passed. LAN: %s %s on %s\n' "$ROUTER_IP" "$LAN_CIDR" "$LAN_IF"
+        return
+    fi
+    cat >"$work/istoreos-tailnet-bootstrap" <<EOF
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+start_service() {
+    procd_open_instance
+    procd_set_param command '$bin' run -c '$work/bootstrap.json'
+    procd_set_param user '$run_user'
+    procd_set_param group '$run_group'
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+EOF
+    ensure_state
+    chmod 0711 "$work"
+    chown "$run_user:$run_group" "$work/bootstrap.json"
+    chmod 0600 "$work/bootstrap.json"
+    chmod 0700 "$work/istoreos-tailnet-bootstrap"
+    if [ -x "$init" ] && "$init" status >/dev/null 2>&1; then
+        bootstrap_resume=1
+        "$init" stop
+    fi
+    bootstrap_running=1
+    "$work/istoreos-tailnet-bootstrap" start
+    printf '%s\n' 'Checking Tailscale authorization...'
+    began=$(date +%s)
+    discovered_login=
+    while :; do
+        if BOX_API_URL="http://127.0.0.1:$api_port" BOX_API_SECRET="$api_secret" \
+            timeout 3 "$bin" api tailscale status 2>/dev/null | grep -Eq 'State:[[:space:]]+Running'; then
+            break
+        fi
+        if [ -z "$discovered_login" ]; then
+            discovered_login=$(login_url_for_config "$work/bootstrap.json")
+            if [ -n "$discovered_login" ]; then
+                printf 'Authorize this Tailscale node, then return here:\n%s\n' "$discovered_login"
+                began=$(date +%s)
+            fi
+        fi
+        elapsed=$(($(date +%s) - began))
+        if [ -n "$discovered_login" ]; then
+            [ "$elapsed" -lt "$AUTH_WAIT" ] || die 'Authorization timed out. Rerun the script to try again.'
+        else
+            [ "$elapsed" -lt 30 ] || die 'Tailscale did not report its login status. Check network access and logread.'
+        fi
+        sleep 1
+    done
+    printf '%s\n' 'Tailscale is online. Looking up Tailnet peers...'
+    attempts=0
+    while :; do
+        # sing-box prints the local node first, followed by peer FQDN, IP and online status.
+        if BOX_API_URL="http://127.0.0.1:$api_port" BOX_API_SECRET="$api_secret" \
+            timeout 3 "$bin" api tailscale peer list >"$work/peer-status" 2>/dev/null; then
+            self_host=$(awk -F '\t' 'NR==1 {sub(/\.$/, "", $1); print $1}' "$work/peer-status")
+            awk -F '\t' '
+                NR > 1 && $1 ~ /^[a-z0-9.-]+\.ts\.net\.?$/ {
+                    sub(/\.$/, "", $1)
+                    print $1, $2, $3
+                }
+            ' "$work/peer-status" >"$work/peers"
+            awk '$3 == "yes" {print $1, $2}' "$work/peers" >"$work/online"
+            if [ "$list_only" -eq 1 ]; then
+                if [ -s "$work/online" ]; then break; fi
+            elif valid_target "$self_host"; then
+                break
+            fi
+        fi
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 12 ]; then break; fi
+        sleep 1
+    done
+    close_bootstrap || die 'Could not restore the Tailscale service after discovery.'
+    if [ "$list_only" -eq 1 ]; then
+        if [ -s "$work/peers" ]; then
+            printf '%s\n' 'MAGICDNS_HOST IPv4 ONLINE'
+            cat "$work/peers"
+        else
+            printf '%s\n' 'No Tailnet peers with MagicDNS names were found.'
+        fi
+        return
+    fi
+    if [ "$gateway" -eq 1 ]; then
+        valid_target "${self_host:-}" || die 'The authorized Tailnet did not report a MagicDNS suffix.'
+        gateway_suffix=${self_host#*.}
+        gateway_probe_name=$(awk 'NR==1 {print $1}' "$work/online")
+        gateway_probe_name=${gateway_probe_name:-$self_host}
+        printf 'Tailnet MagicDNS suffix: %s\n' "$gateway_suffix"
+        return
+    fi
+}
+
+gateway_suffix=${stored_suffix#.}
+gateway_probe_name=$TARGET_HOST
+if [ "$list_only" -eq 1 ] ||
+    { [ "$gateway" -eq 1 ] && [ -z "$gateway_suffix" ] && [ "$check_only" -eq 0 ]; }; then
+    discover_peers
+    if [ "$list_only" -eq 1 ]; then exit 0; fi
+fi
+if [ -n "$TARGET_HOST" ]; then
+    valid_target "$TARGET_HOST" || die 'The target must be a valid MagicDNS FQDN ending in .ts.net.'
+fi
+if [ "$gateway" -eq 1 ]; then
+    gateway_suffix=${gateway_suffix:-${TARGET_HOST#*.}}
+    if [ -z "$gateway_suffix" ] && [ "$check_only" -eq 1 ]; then
+        discover_peers
+        exit 0
+    fi
+    valid_target "$gateway_suffix" || die 'Invalid MagicDNS suffix.'
+    if [ -n "$TARGET_HOST" ]; then
+        case "$TARGET_HOST" in *."$gateway_suffix") ;; *) die 'The existing host is outside the authorized Tailnet.' ;; esac
+    fi
+    dns_rule=/$gateway_suffix/127.0.0.1#$TAILNET_DNS_PORT
+    dns_extra_rule="rebind-domain-ok=/$gateway_suffix/"
+    record=
+    [ -x /sbin/ujail ] || die 'The TCP/UDP gateway requires OpenWrt ujail.'
+    port_valid "$TAILNET_DNS_PORT" && [ "$TAILNET_DNS_PORT" -ne "$HTTP_PORT" ] &&
+        [ "$TAILNET_DNS_PORT" -ne "$HTTPS_PORT" ] || die 'Invalid or conflicting TAILNET_DNS_PORT.'
+    TAILNET_POOL=${TAILNET_POOL:-$(existing_setting '@.dns.servers[2].inet4_range')}
+    TAILNET_POOL=${TAILNET_POOL:-10.255.240.0/24}
+    pool_ip=${TAILNET_POOL%/24}
+    virtual_ip_available "$pool_ip" && [ "${pool_ip##*.}" = 0 ] &&
+        [ "$TAILNET_POOL" = "$pool_ip/24" ] || die 'TAILNET_POOL must be a free private IPv4 /24.'
+    virtual_ip_available "${pool_ip%.*}.255" || die 'The Tailnet pool conflicts with routing or PassWall2.'
+    [ -z "$(ip -4 route show table all root "$TAILNET_POOL")" ] ||
+        die 'An existing route is inside TAILNET_POOL.'
+    [ "${VIRTUAL_IP%.*}" != "${pool_ip%.*}" ] || die 'TAILNET_POOL overlaps the single-host address.'
+    gateway_probe_name=${gateway_probe_name:-$NODE_NAME.$gateway_suffix}
+    policy_rule=$(ip -4 rule show pref "$gateway_priority")
+    if [ -n "$policy_rule" ]; then
+        [ -n "$stored_suffix" ] &&
+            printf '%s\n' "$policy_rule" | grep -Eq "^[0-9]+:[[:space:]]+from all fwmark $gateway_mark lookup $gateway_table$" ||
+            die "IPv4 policy rule priority $gateway_priority is already in use."
+    elif [ -n "$(ip -4 route show table "$gateway_table" 2>/dev/null || true)" ]; then
+        die "IPv4 routing table $gateway_table is already in use."
+    fi
+else
+    dns_rule=/$TARGET_HOST/
+    dns_extra_rule=
+    record="host-record=$TARGET_HOST,$VIRTUAL_IP"
+fi
+local_rule="server=$dns_rule"
+
+if [ "$gateway" -eq 1 ]; then
+    legacy_route=
+    if [ -n "$TARGET_HOST" ]; then
+        legacy_route="{\"inbound\":[\"tailnet-transparent\"],\"ip_cidr\":[\"$VIRTUAL_IP/32\"],\"action\":\"route-options\",\"override_address\":\"$TARGET_HOST\"},"
+    fi
+    cat >"$work/config.json" <<EOF
+{
+  "log":{"level":"info"},
+  "inbounds":[
+    {"type":"tproxy","tag":"tailnet-transparent","listen":"127.0.0.1","listen_port":$HTTPS_PORT},
+    {"type":"direct","tag":"tailnet-dns","listen":"127.0.0.1","listen_port":$TAILNET_DNS_PORT}
+  ],
+  "endpoints":[{
+    "type":"tailscale","tag":"ts-ep","hostname":"$NODE_NAME",
+    "state_directory":"$state","taildrop_directory":"$state/Taildrop",
+    "system_interface":false,"domain_resolver":"system-dns"
+  }],
+  "dns":{
+    "servers":[
+      {"type":"local","tag":"system-dns"},
+      {"type":"tailscale","tag":"tailnet-magicdns","endpoint":"ts-ep"},
+      {"type":"fakeip","tag":"tailnet-virtual-ip","inet4_range":"$TAILNET_POOL"}
+    ],
+    "rules":[
+      {"inbound":["tailnet-dns"],"domain_suffix":[".$gateway_suffix"],"query_type":["A"],"action":"evaluate","server":"tailnet-magicdns","tag":"known-node","disable_cache":true},
+      {"inbound":["tailnet-dns"],"match_response":"known-node","ip_accept_any":true,"action":"route","server":"tailnet-virtual-ip","rewrite_ttl":60},
+      {"inbound":["tailnet-dns"],"match_response":"known-node","action":"respond"},
+      {"inbound":["tailnet-dns"],"domain_suffix":[".$gateway_suffix"],"action":"predefined","rcode":"NOERROR"},
+      {"inbound":["tailnet-dns"],"action":"reject"}
+    ],
+    "final":"system-dns"
+  },
+  "outbounds":[{"type":"block","tag":"blocked"}],
+  "route":{
+    "rules":[
+      {"inbound":["tailnet-dns"],"action":"hijack-dns"},
+      $legacy_route
+      {"inbound":["tailnet-transparent"],"domain_suffix":[".$gateway_suffix"],"action":"resolve","server":"tailnet-magicdns","strategy":"ipv4_only","disable_cache":true,"timeout":"5s"},
+      {"inbound":["tailnet-transparent"],"domain_suffix":[".$gateway_suffix"],"action":"route","outbound":"ts-ep"}
+    ],
+    "final":"blocked"
+  },
+  "experimental":{"cache_file":{"enabled":true,"path":"$state/gateway.db","store_fakeip":true}}
+}
+EOF
+    cat >"$work/capabilities.json" <<'EOF'
+{"bounding":["CAP_NET_RAW","CAP_NET_BIND_SERVICE"],"effective":["CAP_NET_RAW","CAP_NET_BIND_SERVICE"],"ambient":["CAP_NET_RAW","CAP_NET_BIND_SERVICE"],"permitted":["CAP_NET_RAW","CAP_NET_BIND_SERVICE"],"inheritable":["CAP_NET_RAW","CAP_NET_BIND_SERVICE"]}
+EOF
+    legacy_redirect=
+    legacy_accept=
+    tproxy_destinations=$TAILNET_POOL
+    legacy_bypass=
+    if [ -n "$TARGET_HOST" ]; then
+        tproxy_destinations="{ $TAILNET_POOL, $VIRTUAL_IP }"
+        legacy_bypass="ip daddr $VIRTUAL_IP tcp dport 80 return"
+        legacy_redirect="iifname \"$LAN_IF\" ip saddr $LAN_CIDR ip daddr $VIRTUAL_IP tcp dport 80 counter dnat ip to $ROUTER_IP:$HTTP_PORT"
+        legacy_accept="iifname \"$LAN_IF\" ip saddr $LAN_CIDR tcp dport $HTTP_PORT ct status dnat ct original ip daddr $VIRTUAL_IP ct original proto-dst 80 accept"
+    fi
+    cat >"$work/rules.nft" <<EOF
+destroy table inet $table
+table inet $table {
+    chain transparent {
+        type filter hook prerouting priority mangle; policy accept;
+        $legacy_bypass
+        iifname "$LAN_IF" ip saddr $LAN_CIDR ip daddr $tproxy_destinations meta l4proto { tcp, udp } counter tproxy ip to 127.0.0.1:$HTTPS_PORT meta mark set $gateway_mark accept
+        iifname "$LAN_IF" ip saddr $LAN_CIDR ip daddr $tproxy_destinations meta l4proto { tcp, udp } drop
+    }
+    chain lan_redirect {
+        type nat hook prerouting priority dstnat + 1; policy accept;
+        $legacy_redirect
+    }
+    chain listener_guard {
+        type filter hook input priority filter - 1; policy accept;
+        $legacy_accept
+        iifname "$LAN_IF" ip saddr $LAN_CIDR ip daddr $tproxy_destinations meta mark $gateway_mark accept
+        iifname != "lo" ip daddr { $ROUTER_IP, 127.0.0.1 } meta l4proto { tcp, udp } th dport { $HTTP_PORT, $HTTPS_PORT, $TAILNET_DNS_PORT } drop
+    }
+}
+EOF
+else
+cat >"$work/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "direct", "tag": "istoreos-https-in",
+    "listen": "$ROUTER_IP", "listen_port": $HTTPS_PORT, "network": "tcp",
+    "override_address": "$TARGET_HOST", "override_port": 443
+  }],
+  "endpoints": [{
+    "type": "tailscale", "tag": "ts-ep", "hostname": "$NODE_NAME",
+    "state_directory": "$state", "taildrop_directory": "$state/Taildrop",
+    "accept_routes": true, "system_interface": false,
+    "domain_resolver": "system-dns"
+  }],
+  "dns": {
+    "servers": [
+      {"type": "local", "tag": "system-dns"},
+      {"type": "tailscale", "tag": "tailnet-magicdns", "endpoint": "ts-ep"}
+    ],
+    "final": "system-dns"
+  },
+  "outbounds": [{"type": "block", "tag": "blocked"}],
+  "route": {
+    "rules": [
+      {"inbound": ["istoreos-https-in"], "action": "resolve", "server": "tailnet-magicdns", "strategy": "ipv4_only", "disable_cache": true, "timeout": "5s"},
+      {"inbound": ["istoreos-https-in"], "action": "route", "outbound": "ts-ep"}
+    ],
+    "final": "blocked"
+  }
+}
+EOF
+
+cat >"$work/rules.nft" <<EOF
+destroy table inet $table
+table inet $table {
+    chain lan_redirect {
+        type nat hook prerouting priority dstnat + 1; policy accept;
+        iifname "$LAN_IF" ip saddr $LAN_CIDR ip daddr $VIRTUAL_IP tcp dport 80 counter dnat ip to $ROUTER_IP:$HTTP_PORT
+        iifname "$LAN_IF" ip saddr $LAN_CIDR ip daddr $VIRTUAL_IP tcp dport 443 counter dnat ip to $ROUTER_IP:$HTTPS_PORT
+    }
+    chain listener_guard {
+        type filter hook input priority filter - 1; policy accept;
+        iifname "$LAN_IF" ip saddr $LAN_CIDR ip daddr $ROUTER_IP tcp dport $HTTP_PORT ct status dnat ct original ip daddr $VIRTUAL_IP ct original proto-dst 80 accept
+        iifname "$LAN_IF" ip saddr $LAN_CIDR ip daddr $ROUTER_IP tcp dport $HTTPS_PORT ct status dnat ct original ip daddr $VIRTUAL_IP ct original proto-dst 443 accept
+        iifname "lo" ip saddr $ROUTER_IP ip daddr $ROUTER_IP tcp dport $HTTPS_PORT accept
+        ip daddr $ROUTER_IP tcp dport { $HTTP_PORT, $HTTPS_PORT } counter drop
+    }
+}
+EOF
+fi
+
+cat >"$work/init" <<EOF
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+
+start_service() {
+    if [ '$gateway' -eq 1 ]; then
+        policy=\$(ip -4 rule show pref '$gateway_priority') || return 1
+        if [ -z "\$policy" ]; then
+            [ -z "\$(ip -4 route show table '$gateway_table' 2>/dev/null)" ] || return 1
+            ip -4 route add local 0.0.0.0/0 dev lo table '$gateway_table' || return 1
+            if ! ip -4 rule add pref '$gateway_priority' fwmark '$gateway_mark' lookup '$gateway_table'; then
+                ip -4 route del local 0.0.0.0/0 dev lo table '$gateway_table'
+                return 1
+            fi
+        else
+            printf '%s\n' "\$policy" | grep -Eq '^[0-9]+:[[:space:]]+from all fwmark $gateway_mark lookup $gateway_table\$' || return 1
+        fi
+    fi
+    nft -f '$base/istoreos-web.nft' || return 1
+
+    procd_open_instance https-tunnel
+    if [ '$gateway' -eq 1 ]; then
+        procd_set_param command /sbin/ujail -C '$base/capabilities.json' -U '$run_user' -G '$run_group' -- '$bin' run -c '$base/config.json'
+    else
+        procd_set_param command '$bin' run -c '$base/config.json'
+        procd_set_param user '$run_user'
+        procd_set_param group '$run_group'
+    fi
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_set_param respawn 3600 5 5
+    procd_close_instance
+
+    if [ -n '$TARGET_HOST' ]; then
+        procd_open_instance http-redirect
+        procd_set_param command /usr/sbin/uhttpd -f -p '$ROUTER_IP:$HTTP_PORT' -h '$base/redirect' -I index.cgi -x / -D -E /index.cgi
+        procd_set_param user '$run_user'
+        procd_set_param group '$run_group'
+        procd_set_param stderr 1
+        procd_set_param respawn 3600 5 5
+        procd_close_instance
+    fi
+}
+
+stop_service() {
+    nft destroy table inet '$table'
+    if [ '$gateway' -eq 1 ]; then
+        if ip -4 rule del pref '$gateway_priority' fwmark '$gateway_mark' lookup '$gateway_table' 2>/dev/null; then
+            ip -4 route del local 0.0.0.0/0 dev lo table '$gateway_table' 2>/dev/null || true
+        fi
+    fi
+}
+EOF
+
+cat >"$work/index.cgi" <<EOF
+#!/bin/sh
+printf 'Status: 302 Found\r\nLocation: https://$TARGET_HOST/\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n'
+EOF
+
+printf '%s\n' "$record" "$local_rule" "$dns_extra_rule" | sed '/^$/d' >"$work/dns-record.conf"
+"$bin" check -c "$work/config.json"
+sh -n "$work/init"
+sh -n "$work/index.cgi"
+nft -c -f "$work/rules.nft"
+dnsmasq --test -C "$work/dns-record.conf"
+
+[ -z "$(uci changes dhcp)" ] || die 'Resolve pending UCI changes in dhcp first.'
+if uci -q get "$section" >/dev/null; then
+    [ "$(uci -q get "$section.name")" = "$TARGET_HOST" ] &&
+        [ "$(uci -q get "$section.ip")" = "$VIRTUAL_IP" ] ||
+        die "The existing $section belongs to a different host or virtual IP."
+fi
+
+: >"$work/workers"
+for conf in "$pw"/acl/*_dnsmasq.conf; do
+    [ -f "$conf" ] || continue
+    name=${conf##*/}
+    name=${name%_dnsmasq.conf}
+    case "$name" in ''|*[!a-zA-Z0-9_.-]*) die "Unexpected PassWall2 DNS worker name: $name" ;; esac
+    pidfile=${conf%.conf}.pid
+    binary=$pw/bin/dnsmasq_$name
+    [ -s "$pidfile" ] && [ -x "$binary" ] || continue
+    pid=$(cat "$pidfile")
+    case "$pid" in ''|*[!0-9]*) die "Unexpected PID file: $pidfile" ;; esac
+    if ! kill -0 "$pid" 2>/dev/null; then continue; fi
+    tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fxq "$conf" ||
+        die "Unexpected process owns $pidfile."
+    port=$(sed -n 's/^port=//p' "$conf")
+    case "$port" in ''|*[!0-9]*) die "Cannot detect DNS port in $conf." ;; esac
+    printf '%s %s %s %s %s\n' "$conf" "$pidfile" "$binary" "$name" "$port" >>"$work/workers"
+done
+if nft list chain inet passwall2 PSW2_DNS 2>/dev/null | grep -q 'redirect to'; then
+    [ -s "$work/workers" ] || die 'PassWall2 redirects DNS, but no supported active DNS worker was found.'
+fi
+if [ -x "$init" ]; then
+    if "$init" status >/dev/null 2>&1; then old_running=1; fi
+    if "$init" enabled; then old_enabled=1; fi
+fi
+ports="$HTTP_PORT $HTTPS_PORT"
+if [ "$gateway" -eq 1 ]; then ports="$ports $TAILNET_DNS_PORT"; fi
+for port in $ports; do
+    listener=$(netstat -lntp 2>/dev/null | awk -v suffix=":$port" '
+        $4 ~ (suffix "$") && $6 == "LISTEN" {print $7; exit}
+    ')
+    if [ -z "$listener" ]; then continue; fi
+    pid=${listener%%/*}
+    if [ "$old_running" -eq 1 ] && [ -r "/proc/$pid/cmdline" ] &&
+        tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fxq -e "$base/config.json" -e "$base/redirect"; then
+        continue
+    fi
+    die "TCP port $port is already in use. Set HTTP_PORT or HTTPS_PORT to a free port."
+done
+if [ "$check_only" -eq 1 ]; then
+    printf 'Checks passed. sing-box: %s\n' "$bin"
+    printf 'LAN: %s %s on %s\n' "$ROUTER_IP" "$LAN_CIDR" "$LAN_IF"
+    if [ "$gateway" -eq 1 ]; then
+        printf 'Tailnet suffix: %s, address pool: %s, node: %s\n' "$gateway_suffix" "$TAILNET_POOL" "$NODE_NAME"
+    else
+        printf 'Target: https://%s/ (local address %s), Tailnet node: %s\n' "$TARGET_HOST" "$VIRTUAL_IP" "$NODE_NAME"
+    fi
+    exit 0
+fi
+snapshot=$(mktemp -d /root/istoreos-tailnet-web.XXXXXX)
+for name in config.json istoreos-web.nft capabilities.json; do
+    if [ -f "$base/$name" ]; then cp -p "$base/$name" "$snapshot/$name"; fi
+done
+if [ -f "$base/redirect/index.cgi" ]; then cp -p "$base/redirect/index.cgi" "$snapshot/index.cgi"; fi
+if [ -f "$init" ]; then cp -p "$init" "$snapshot/service.init"; fi
+cp -p "$dhcp" "$snapshot/dhcp"
+cp "$work/workers" "$snapshot/workers"
+printf 'running=%s\nenabled=%s\n' "$old_running" "$old_enabled" >"$snapshot/service-status"
+
+changed=0
+if ! cmp -s "$work/config.json" "$base/config.json" ||
+    ! cmp -s "$work/init" "$init" ||
+    ! cmp -s "$work/rules.nft" "$base/istoreos-web.nft" ||
+    ! cmp -s "$work/index.cgi" "$base/redirect/index.cgi" ||
+    { [ "$gateway" -eq 1 ] && ! cmp -s "$work/capabilities.json" "$base/capabilities.json"; } ||
+    [ "$old_running" -eq 0 ]; then changed=1; fi
+
+if [ "$changed" -eq 1 ]; then
+    service_changed=1
+    mkdir -p "$base/redirect"
+    chmod 0755 "$base" "$base/redirect"
+    ensure_state
+    cp "$work/config.json" "$base/config.json"
+    cp "$work/rules.nft" "$base/istoreos-web.nft"
+    cp "$work/index.cgi" "$base/redirect/index.cgi"
+    cp "$work/init" "$init"
+    if [ "$gateway" -eq 1 ]; then
+        cp "$work/capabilities.json" "$base/capabilities.json"
+        chmod 0644 "$base/capabilities.json"
+    fi
+    chmod 0644 "$base/config.json" "$base/istoreos-web.nft"
+    chmod 0755 "$base/redirect/index.cgi" "$init"
+    if [ "$old_running" -eq 1 ]; then "$init" restart; else "$init" start; fi
+fi
+
+probe_tls() {
+    curl --noproxy '*' --connect-to "$TARGET_HOST:443:$ROUTER_IP:$HTTPS_PORT" --connect-timeout 2 --max-time 4 \
+        --silent --show-error --fail --output /dev/null "https://$TARGET_HOST/"
+}
+
+probe_gateway_dns() {
+    nslookup -type=A "$gateway_probe_name" "$1" 2>/dev/null |
+        awk -v prefix="${pool_ip%.*}." -v legacy="$VIRTUAL_IP" -v name="$TARGET_HOST" -v probe="$gateway_probe_name" '
+        $1 == "Address:" && (index($2,prefix) == 1 || (name == probe && $2 == legacy)) {found=1}
+        END {exit !found}
+    '
+}
+
+started=$(date +%s)
+login_url=
+while :; do
+    if [ "$gateway" -eq 1 ]; then
+        if probe_gateway_dns "127.0.0.1:$TAILNET_DNS_PORT"; then break; fi
+    elif probe_tls 2>/dev/null; then
+        break
+    fi
+    if [ -z "$login_url" ]; then
+        login_url=$(login_url_for_config "$base/config.json")
+        if [ -n "$login_url" ]; then
+            printf 'Authorize this Tailscale node, then return here:\n%s\n' "$login_url"
+        fi
+    fi
+    elapsed=$(($(date +%s) - started))
+    if [ "$elapsed" -ge 20 ] && [ -z "$login_url" ]; then
+        [ "$gateway" -eq 0 ] || die 'The authorized Tailnet DNS probe could not resolve a peer.'
+        probe_tls || die 'The target HTTPS service could not be reached with a valid certificate.'
+        break
+    fi
+    if [ -n "$login_url" ] && [ "$elapsed" -ge "$AUTH_WAIT" ]; then
+        keep_service=1
+        printf '%s\n' 'Waiting for authorization. DNS was left unchanged. Authorize the node and rerun this script.'
+        exit 2
+    fi
+    sleep 1
+done
+
+dns_has_record() {
+    if [ "$gateway" -eq 1 ]; then
+        probe_gateway_dns "$1" || return 1
+        name="gateway-missing-$$.$gateway_suffix"
+        nslookup -type=A "$name" "$1" 2>&1 | grep -q NXDOMAIN
+        return
+    fi
+    nslookup -type=A "$TARGET_HOST" "$1" 2>/dev/null | grep -Fxq "Address: $VIRTUAL_IP"
+}
+
+configured=0
+if uci -q get 'dhcp.@dnsmasq[0].server' | tr ' ' '\n' | grep -Fxq "$dns_rule" &&
+    dns_has_record 127.0.0.1; then configured=1; fi
+
+if [ "$configured" -eq 0 ]; then
+    dns_changed=1
+    if [ "$gateway" -eq 0 ]; then
+        uci set "$section=hostrecord"
+        uci set "$section.name=$TARGET_HOST"
+        uci set "$section.ip=$VIRTUAL_IP"
+    elif ! uci -q get 'dhcp.@dnsmasq[0].rebind_domain' | tr ' ' '\n' | grep -Fxq "$gateway_suffix"; then
+        uci add_list "dhcp.@dnsmasq[0].rebind_domain=$gateway_suffix"
+    fi
+    if ! uci -q get 'dhcp.@dnsmasq[0].server' | tr ' ' '\n' | grep -Fxq "$dns_rule"; then
+        uci add_list "dhcp.@dnsmasq[0].server=$dns_rule"
+    fi
+    uci commit dhcp
+    /etc/init.d/dnsmasq reload
+    attempts=0
+    until dns_has_record 127.0.0.1; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 10 ] || die 'System dnsmasq did not load the new record.'
+        sleep 1
+    done
+fi
+
+while read -r conf pidfile binary name port; do
+    if grep -Fxq "$local_rule" "$conf" &&
+        { [ -z "$record" ] || grep -Fxq "$record" "$conf"; } &&
+        { [ -z "$dns_extra_rule" ] || grep -Fxq "$dns_extra_rule" "$conf"; } &&
+        dns_has_record "127.0.0.1:$port"; then
+        continue
+    fi
+    cp -p "$conf" "$snapshot/$name.dnsmasq"
+    candidate=$snapshot/$name.candidate
+    awk -v record="$record" -v local_rule="$local_rule" -v extra="$dns_extra_rule" '
+        $0 != local_rule && (record == "" || $0 != record) && (extra == "" || $0 != extra)
+    ' "$conf" >"$candidate"
+    cat "$work/dns-record.conf" >>"$candidate"
+    dnsmasq --test -C "$candidate"
+    dns_changed=1
+    touch "$snapshot/$name.changed"
+    cat "$candidate" >"$conf"
+    worker_restart "$binary" "$conf" "$pidfile"
+    dns_has_record "127.0.0.1:$port" || die "PassWall2 DNS worker $name did not load the record."
+done <"$work/workers"
+
+if [ "$old_enabled" -eq 0 ]; then
+    service_changed=1
+    "$init" enable
+fi
+"$init" enabled
+"$init" status
+if [ "$gateway" -eq 1 ]; then
+    printf 'Use any *.%s hostname with IPv4 gateway and DNS set to %s.\n' "$gateway_suffix" "$ROUTER_IP"
+else
+    printf 'Open http://%s/ with IPv4 gateway and DNS set to %s.\n' "$TARGET_HOST" "$ROUTER_IP"
+fi
+printf 'Configuration backup: %s\n' "$snapshot"

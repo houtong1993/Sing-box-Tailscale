@@ -1,0 +1,5 @@
+istoreOS-devices.txt
+*.key
+*.pem
+__pycache__/
+*.log

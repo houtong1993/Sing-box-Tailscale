@@ -1,0 +1,145 @@
+#!/bin/sh
+# iStoreOS · Sing-box + Tailscale   1.0
+set -u
+set -f
+umask 077
+base=/etc/sing-box-tailscale
+init=/etc/init.d/sing-box-tailscale
+say() { printf '%s\n' "$*"; }
+ask() { printf '%s' "$1"; IFS= read -r answer || exit 0; }
+confirm() { ask "$1 输入 y 确认，回车取消 > "; case "$answer" in y|Y) return 0;; *) say '已取消。'; return 1;; esac; }
+ready() { [ -f "$base/config.json" ] && [ -x "$init" ] || { say '还没有专用网关，请先选 1。'; return 1; }; }
+no_routes() {
+    if [ -e "$base/site-route-backup" ]; then
+        say '请先选 4 保存名单，再选 7 撤销名单。操作结束后选 2 加回。'
+        return 1
+    fi
+}
+lan_params() {
+    ask '逻辑接口名 [lan] > '; lan=${answer:-lan}
+    case "$lan" in *[!a-zA-Z0-9_-]*) say '接口名格式错误。'; return 1;; esac
+    ask '本机 LAN IPv4 [回车自动识别] > '; ip=$answer
+    case "$ip" in *[!0-9.]*) say '请填写本机 IPv4。'; return 1;; esac
+}
+install_gateway() {
+    no_routes || return
+    if [ -e "$base/native-access-backup" ] || [ -e "$base/remote-access-backup.json" ]; then
+        say '已配置远程管理，请先核实版本并撤销远程管理。'; return
+    fi
+    if [ -f "$base/config.json" ]; then
+        confirm '已存在网关。只加设备请选 2。确定重新配置？' || return
+    fi
+    lan_params || return
+    ask '节点名，英文、数字或短横线 [回车沿用或自动生成] > '; node=$answer
+    say '正在预检，请核对输出中的 LAN 地址和网段。首次预检只检查注册配置。'
+    LAN_NETWORK="$lan" ROUTER_IP="$ip" NODE_NAME="$node" sh "$tmp/g" --tailnet --check || return 1
+    confirm '将配置 DNS、透明转发和自启动。已备份并通过本地 LAN 登录？' || return
+    say '如出现授权链接，请在 5 分钟内打开，登录与异地网关相同的 Tailnet。'
+    LAN_NETWORK="$lan" ROUTER_IP="$ip" NODE_NAME="$node" AUTH_WAIT=300 sh "$tmp/g" --tailnet
+    rc=$?
+    case "$rc" in
+        0) say '网关配置完成。请记录上方备份路径。需要远程管理先选 5，只访问异地设备直接选 2。';;
+        2) say '授权可能尚未完成，核对上方提示，授权后重新选 1。';;
+        *) say '安装未完成，请检查上方报错和备份路径。';;
+    esac
+}
+remote() {
+    ready && no_routes || return
+    lan_params || return
+    set -- "$1" --lan-network "$lan"
+    if [ -n "$ip" ]; then set -- "$@" --router-ip "$ip"; fi
+    action=$1; shift
+    if [ "$action" = 6 ]; then
+        confirm '撤销远程管理并重启专用服务，可能断开远程连接。' || return
+        sh "$tmp/r" --rollback "$@" && say '已撤销。请核对控制台中的子网审批和访问策略。'
+    else
+        say '此操作会以 root 运行专用服务，同时启用 LuCI 访问、内置 SSH 和本地子网发布。'
+        sh "$tmp/r" --check "$@" || return 1
+        confirm '已核对访问策略，确定启用并重启专用服务？' || return
+        sh "$tmp/r" "$@" && say '配置完成。按需审批本地网段，SSH 另需授权规则。'
+    fi
+}
+numbered() {
+    if [ -z "$1" ]; then say '  （空）'; return; fi
+    i=0
+    for addr in $1; do
+        i=$((i+1))
+        printf '  %2d  %s\n' "$i" "${addr%/32}"
+    done
+}
+routes() {
+    ready || return
+    old=$(sh "$tmp/s" --show) || return 1
+    case "$old" in 'No managed site routes.') old='';; ''|*[!0-9./[:space:]]*) say '无法核实名单，已停止。'; return 1;; esac
+    say '当前远端设备 / 网段'; numbered "$old"
+    case "$1" in
+        4) return 0;;
+        2)
+            ask '新增 IPv4 或网段，多项用空格分隔 [回车返回] > '
+            case "$answer" in '') return 0;; *[!0-9./[:space:]]*) say '只填 IPv4 或 CIDR，不带端口。'; return 1;; esac
+            set -- $answer
+            [ "$#" -gt 0 ] || return 0
+            next="$old $*";;
+        3)
+            [ -n "$old" ] || return 0
+            ask '要删除的序号 [回车返回] > '
+            [ -n "$answer" ] || return 0
+            next=; found=0; i=0
+            for addr in $old; do
+                i=$((i+1))
+                if [ "$answer" = "$i" ]; then found=1; say "准备删除 ${addr%/32}"; else next="$next $addr"; fi
+            done
+            [ "$found" = 1 ] || { say '序号无效，未修改。'; return 0; };;
+        7) [ -n "$old" ] || return 0; next=;;
+    esac
+    say '变更后的完整名单'; numbered "$next"
+    set -- $next
+    if [ "$#" -eq 0 ]; then
+        confirm '将撤销全部附加名单，恢复首次添加前的配置并重启专用服务。' || return
+        MENU_EXPECT="$old" sh "$tmp/s" --rollback || return 1
+    else
+        MENU_EXPECT="$old" sh "$tmp/s" --check "$@" || return 1
+        confirm '名单对整个本地 LAN 生效。确定应用并重启专用服务？' || return
+        MENU_EXPECT="$old" sh "$tmp/s" --apply "$@" || return 1
+    fi
+    say '名单操作完成。请从使用本机作网关的 Wi-Fi 设备测试实际服务端口。'
+}
+main() {
+    say '请从本地 LAN 操作。变更会重启专用服务，首次安装前请备份。'
+    while :; do
+        state=未安装
+        if [ -x "$init" ]; then
+            if "$init" running >/dev/null 2>&1; then state=运行中; else state=未运行; fi
+        fi
+        say "
+  iStoreOS  ·  Tailscale 网关     $state
+  ──────────────────────────────────
+  1  新地点安装 / 重新配置网关
+  2  添加远端设备       3  按序号删除
+  4  查看设备名单       7  撤销全部名单
+  5  启用远程管理       6  撤销远程管理
+  8  查看服务状态       0  退出"
+        ask '请选择 > '
+        case "$answer" in
+            1) install_gateway;;
+            2|3|4|7) routes "$answer";;
+            5|6) remote "$answer";;
+            8) if ready; then
+                   "$init" status
+                   if [ -d "$base/native-access-backup" ]; then say '检测到远程管理配置备份。'; fi
+                   nft list chain inet istoreos_tailnet_http transparent
+               fi;;
+            0) exit 0;;
+            *) say '请输入菜单数字。';;
+        esac || say '操作未完成，请核对上方信息。'
+    done
+}
+case "${1:-}" in
+    --help|-h) say '用法  sh /root/tailnet.sh  （本地 root SSH）'; exit 0;;
+    --self-test) ;;
+    '') [ "$(id -u)" = 0 ] && command -v ubus >/dev/null || { say '请在 iStoreOS 上使用 root 运行。'; exit 1; };;
+    *) say '未知参数。请直接运行 sh /root/tailnet.sh'; exit 1;;
+esac
+tmp=$(mktemp -d /tmp/tailnet-menu.XXXXXX) || exit 1
+trap 'rm -f "$tmp/g" "$tmp/r" "$tmp/s"; rmdir "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
