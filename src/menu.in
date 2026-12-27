@@ -1,5 +1,5 @@
 #!/bin/sh
-# iStoreOS · Sing-box + Tailscale   1.0
+# iStoreOS · Sing-box + Tailscale   1.1
 set -u
 set -f
 umask 077
@@ -104,22 +104,57 @@ routes() {
     fi
     say '名单操作完成。请从使用本机作网关的 Wi-Fi 设备测试实际服务端口。'
 }
-main() {
-    say '请从本地 LAN 操作。变更会重启专用服务，首次安装前请备份。'
-    while :; do
-        state=未安装
-        if [ -x "$init" ]; then
-            if "$init" running >/dev/null 2>&1; then state=运行中; else state=未运行; fi
+# Keep the menu readable on a 24-line terminal, including without ANSI.
+menu_line() {
+    if [ "$color" = 1 ]; then
+        printf '  \033[1;%sm[%s]\033[0m  %s\n' "$1" "$2" "$3"
+    else
+        printf '  [%s]  %s\n' "$2" "$3"
+    fi
+}
+draw_menu() {
+    state=未安装; tone=33; setup=安装网关
+    if [ -x "$init" ]; then
+        setup=重新配置网关
+        if "$init" running >/dev/null 2>&1; then
+            state=运行中; tone=32
+        else
+            state=未运行; tone=31
         fi
-        say "
-  iStoreOS  ·  Tailscale 网关     $state
-  ──────────────────────────────────
-  1  新地点安装 / 重新配置网关
-  2  添加远端设备       3  按序号删除
-  4  查看设备名单       7  撤销全部名单
-  5  启用远程管理       6  撤销远程管理
-  8  查看服务状态       0  退出"
-        ask '请选择 > '
+    fi
+    if [ "$color" = 1 ]; then
+        printf '\n  \033[1;36miStoreOS  /  Tailscale 网关\033[0m    \033[1;%sm%s\033[0m\n' "$tone" "$state"
+    else
+        printf '\n  iStoreOS  /  Tailscale 网关    %s\n' "$state"
+    fi
+    say '  ─────────────────────────────────────'
+    menu_line 36 1 "$setup"
+    say ''
+    menu_line 32 2 '添加远端设备'
+    say ''
+    menu_line 33 3 '按序号删除设备'
+    say ''
+    menu_line 35 4 '查看设备名单'
+    say ''
+    menu_line 94 5 '启用远程管理'
+    say ''
+    menu_line 33 6 '撤销远程管理'
+    say ''
+    menu_line 31 7 '撤销全部名单'
+    say ''
+    menu_line 36 8 '查看服务状态'
+    say '  ─────────────────────────────────────'
+    menu_line 37 0 '退出'
+    say ''
+}
+main() {
+    color=0
+    if [ -t 1 ] && [ "${TERM:-}" != dumb ] && [ -z "${NO_COLOR:-}" ]; then color=1; fi
+    say '请在本地 LAN 操作，首次安装前请备份。'
+    say '变更会重启专用服务，远程连接可能中断。'
+    while :; do
+        draw_menu
+        ask '  请选择 [0-8] > '
         case "$answer" in
             1) install_gateway;;
             2|3|4|7) routes "$answer";;
