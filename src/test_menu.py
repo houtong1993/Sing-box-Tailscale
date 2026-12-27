@@ -43,97 +43,46 @@ for cmds,expected in cases:
  assert not r.stderr and r.returncode==0 and (expected.lstrip('!').encode() in r.stdout)!=expected.startswith('!'),(cmds,r.stderr,r.stdout.decode()[:600])
  print(cmds,'OK')
 
-# Run display and OAuth error paths with offline fixtures only.
-fixture = r'''
-name_file=$tmp/test-name
-get_field(){
-    case "$1" in
-        *hostname*) echo local-router;;
-        *domain_suffix*) echo .demo.ts.net;;
-    esac
-}
-curl(){
-    case "$*" in *fixture-secret*|*fixture-token*) exit 2;; esac
-    payload=$(cat)
-    case "$*" in
-        *oauth/token)
-            [ "$scenario" != offline ] || return 1
-            [ "$payload" = 'client_id=test&client_secret=tskey-client-fixture-secret&grant_type=client_credentials&scope=devices%3Acore%3Aread' ] || return 1
-            echo fixture-token;;
-        */device/nTest)
-            [ "$payload" = 'Authorization: Bearer fixture-token' ] || return 1
-            echo device;;
-        *) return 1;;
-    esac
-}
-jsonfilter(){
-    data=$(cat)
-    case "$data:$2" in
-        fixture-token:@.access_token) echo fixture-token;;
-        device:@.nodeId) echo "$node";;
-        device:@.name) echo "$dns";;
-        *) return 1;;
-    esac
-}
-color=0
-trap 'rm -f "$tmp/s" "$tmp/r" "$tmp/g" "$name_file"; rmdir "$tmp"' EXIT
+# Display-only paths must never write a gateway config or invoke its service.
+fixture=r'''
+alias_file=$tmp/alias
+legacy_name_file=$tmp/legacy
+base=$tmp/base
+init=$tmp/init
+trap 'rm -f "$tmp/s" "$tmp/g" "$tmp/r" "$alias_file" "$legacy_name_file" "$tmp/init" "$tmp/touched" "$base/config.json"; rmdir "$base" "$tmp"' EXIT
+mkdir "$base"
+echo original >"$base/config.json"
+printf '#!/bin/sh\ntouch "%s/touched"\n' "$tmp" >"$init"
+chmod +x "$init"
+color=0 rule=---
+get_field(){ cat "$base/config.json"; }
 show_name
-printf '%s\n' nTest test tskey-client-fixture-secret local-router > "$name_file"
-scenario=ok node=nTest dns=renamed.demo.ts.net
-show_name
-dns=new-name.demo.ts.net.
-show_name
-node=nOther
-show_name
-node=nTest dns=wrong.other.ts.net
-show_name
-dns='bad name.demo.ts.net'
-show_name
-scenario=offline
-show_name
-scenario=ok
-printf '%s\n' nTest test tskey-client-fixture-secret changed-router > "$name_file"
-show_name
-'''
-r=sp.run(['C:/Program Files/Git/bin/bash.exe','--posix','-s'],input=(s.rsplit('\nmain',1)[0]+'\n'+fixture).encode(),capture_output=True)
-out=r.stdout.decode()
-assert not r.returncode and not r.stderr and out.count('本地名称    local-router')==8,(out,r.stderr)
-assert out.count('同步不可用')==5 and 'renamed' in out and 'new-name' in out and 'fixture-' not in out,out
-print('Name display and fallback tests OK')
-
-# Simulate an interactive terminal without accessing the actual router or /root.
-setup = r'''
-interactive=0
-ui_cols=80
-rule=---
-stty(){ return 0; }
-scenario=ok node=nTest dns=verified.demo.ts.net
-name_settings <<'INPUT'
+name_settings <<'INPUT' || exit 1
 1
-nTest
-test
-tskey-client-fixture-secret
-y
+义乌家里
 INPUT
-[ "$?" = 0 ] || exit 1
+[ "$(cat "$alias_file")" = 义乌家里 ] || exit 2
 show_name
-scenario=offline
-name_settings <<'INPUT'
-1
-nOther
-test
-tskey-client-other
+if valid_alias "$(printf 'bad\033[2J')"; then exit 3; fi
+name_settings <<'INPUT' || exit 4
+2
+n
 INPUT
-scenario=ok
-show_name
-name_settings <<'INPUT'
+[ -f "$alias_file" ] || exit 5
+name_settings <<'INPUT' || exit 6
 2
 y
 INPUT
-[ ! -e "$name_file" ] || exit 1
+[ ! -e "$alias_file" ] || exit 7
+show_name
+echo unused >"$legacy_name_file"
+name_settings <<'INPUT' || exit 8
+3
+y
+INPUT
+[ ! -e "$legacy_name_file" ] && [ ! -e "$tmp/touched" ] && [ "$(get_field)" = original ] || exit 9
 '''
-mock=s.rsplit('\nmain',1)[0].replace('[ -t 0 ]','true')+'\n'+fixture.split('\nshow_name')[0]+setup
-r=sp.run(['C:/Program Files/Git/bin/bash.exe','--posix','-s'],input=mock.encode(),capture_output=True)
+r=sp.run(['C:/Program Files/Git/bin/bash.exe','--posix','-s'],input=(s.rsplit('\nmain',1)[0]+'\n'+fixture).encode(),capture_output=True)
 out=r.stdout.decode()
-assert not r.returncode and not r.stderr and out.count('节点名称    verified')==2 and 'fixture-' not in out,(out,r.stderr)
-print('Setup, failed update retention and removal OK')
+assert not r.returncode and not r.stderr and '节点名称    义乌家里' in out and out.count('节点名称    original')>=3,(r.returncode,r.stderr,out[-400:])
+print('Display alias, cancellation, reset, no restart and old credential cleanup OK')

@@ -22,13 +22,8 @@
 
 指定开放按主机发布 /32 路由。切换模式后请核对 Tailscale 控制台中的路由审批和访问策略。通过外部客户端测试已授权设备、未授权设备、LuCI 和 SSH，再从本地验证原有远端名单。
 
-## 6 节点名称同步（可选）
+## 6 节点显示名
 
-默认关闭，不配置也可正常使用网关。此功能只改变菜单显示，不改本机 hostname，不启动 sing-box API，不重启服务。
-
-1. 在 [Tailscale Machines](https://login.tailscale.com/admin/machines) 打开这台网关的详情，复制 Node ID（通常以 n 开头）。
-2. 按 [Tailscale OAuth 客户端说明](https://tailscale.com/docs/features/oauth-clients) 创建独立客户端，只授予 Devices Core 读取权限（`devices:core:read`）。该权限可能读取整个 Tailnet 的设备信息，脚本只请求指定设备。请勿使用登录授权密钥或提供写权限。
-3. 通过本地可信 SSH 进入菜单，选 **6 → 1**，依次输入 Node ID、OAuth Client ID 和 Client Secret。输入 Secret 时不回显。核对两个名称后按 y 保存。请勿把凭据发给他人。
-4. 每次进入主菜单时查询一次。页面停留期间不会轮询。网络异常、设备不匹配或授权失效时显示本地名称。需 curl、可用的 HTTPS 证书和正确的路由器时间，每次查询包含两次最长各 3 秒的请求。
-
-凭据明文保存在路由器 `/root/.tailnet-menu-name`（权限 600）。请保护路由器和备份。**6 → 2** 只移除本机凭据，不再使用时请同时在管理端撤销 OAuth 客户端。更换节点身份后请重新绑定。
+- **6 → 1** 设置节点显示名，例如「义乌家里」。名称保存在 /root/.tailnet-menu-alias，仅用于本机菜单。不会更改 sing-box、iStoreOS 或 Tailscale 管理端的名称，也不会重启服务。
+- **6 → 2** 清除显示名，恢复显示原有的 sing-box 节点名称。
+- 旧版保存过同步凭据时，**6 → 3** 可确认删除 /root/.tailnet-menu-name。新版不再读取凭据内容或查询云端。请在 Tailscale 后台另行撤销不再需要的专用客户端。
