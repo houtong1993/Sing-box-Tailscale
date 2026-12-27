@@ -26,4 +26,3 @@
 
 - **6 → 1** 设置节点显示名，例如「义乌家里」。名称保存在 /root/.tailnet-menu-alias，仅用于本机菜单。不会更改 sing-box、iStoreOS 或 Tailscale 管理端的名称，也不会重启服务。
 - **6 → 2** 清除显示名，恢复显示原有的 sing-box 节点名称。
-- 旧版保存过同步凭据时，**6 → 3** 可确认删除 /root/.tailnet-menu-name。新版不再读取凭据内容或查询云端。请在 Tailscale 后台另行撤销不再需要的专用客户端。

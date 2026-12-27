@@ -1,5 +1,5 @@
 #!/bin/sh
-# iStoreOS · Sing-box + Tailscale   1.3.3
+# iStoreOS · Sing-box + Tailscale   1.3.4
 set -u
 set -f
 umask 077
@@ -281,7 +281,6 @@ menu_line() {
     fi
 }
 alias_file=/root/.tailnet-menu-alias
-legacy_name_file=/root/.tailnet-menu-name
 valid_alias() {
     [ -n "$1" ] && [ "$(printf '%s' "$1" | wc -c)" -le 72 ] &&
         ! printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]' &&
@@ -290,19 +289,19 @@ valid_alias() {
 show_name() {
     if [ -f "$alias_file" ] && [ ! -L "$alias_file" ] &&
         IFS= read -r display_name <"$alias_file" && valid_alias "$display_name"; then
-        notice 96 "节点名称    $display_name"
+        notice 96 "${1:-节点名称}    $display_name"
     else
-        printf '  节点名称    %s\n' "$(get_field '@.endpoints[0].hostname')"
+        printf '  %s    %s\n' "${1:-节点名称}" "$(get_field '@.endpoints[0].hostname')"
     fi
-    if [ -f "$legacy_name_file" ]; then notice 93 '发现旧版凭据，选 6 → 3 清理。'; fi
 }
 name_settings() (
-    notice 96 '节点显示名 · 仅在本机菜单显示'
-    show_name
+    heading 节点显示名
+    say ''
+    show_name 当前名称
+    say ''
     divider
     menu_line 92 1 '设置显示名（支持中文）' 84
     menu_line 93 2 '清除显示名' 221
-    if [ -f "$legacy_name_file" ]; then menu_line 91 3 '删除旧版同步凭据' 203; fi
     divider
     menu_line 90 0 返回主菜单 249
     ask '  请选择操作 › '
@@ -319,10 +318,6 @@ name_settings() (
         2) confirm '清除显示名？' || return 0
            rm -f "$alias_file" || return 1
            notice 92 '已清除显示名。';;
-        3) [ -f "$legacy_name_file" ] && [ ! -L "$legacy_name_file" ] || return 1
-           confirm '删除旧版凭据文件？云端客户端需另行撤销。' || return 0
-           rm -f "$legacy_name_file" || return 1
-           notice 92 '已移除旧版本机凭据。';;
         *) notice 93 '无效选项。';;
     esac
 )
@@ -339,17 +334,19 @@ draw_menu() {
     screen
     if [ "$ui_cols" -ge 46 ]; then
         notice '1;36' '╔════════════════════════════════════════╗'
-        notice '1;36' '║   Sing-box · Tailscale 组网  v1.3.3  ║'
+        notice '1;36' '║    Sing-box · Tailscale 组网  v1.3.4   ║'
         notice '1;36' '╚════════════════════════════════════════╝'
     else
         notice '1;36' 'Sing-box · Tailscale'
-        notice 96 '组网管理  v1.3.3'
+        notice 96 '组网管理  v1.3.4'
         divider
     fi
+    say ''
     printf '  服务状态  '
     notice "$tone" "● $state"
     if [ -f "$base/config.json" ]; then
         show_name
+        say ''
         heading 访问概览
         if load_access; then
             count=0

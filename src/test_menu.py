@@ -46,15 +46,14 @@ for cmds,expected in cases:
 # Display-only paths must never write a gateway config or invoke its service.
 fixture=r'''
 alias_file=$tmp/alias
-legacy_name_file=$tmp/legacy
 base=$tmp/base
 init=$tmp/init
-trap 'rm -f "$tmp/s" "$tmp/g" "$tmp/r" "$alias_file" "$legacy_name_file" "$tmp/init" "$tmp/touched" "$base/config.json"; rmdir "$base" "$tmp"' EXIT
+trap 'rm -f "$tmp/s" "$tmp/g" "$tmp/r" "$alias_file" "$tmp/init" "$tmp/touched" "$base/config.json"; rmdir "$base" "$tmp"' EXIT
 mkdir "$base"
 echo original >"$base/config.json"
 printf '#!/bin/sh\ntouch "%s/touched"\n' "$tmp" >"$init"
 chmod +x "$init"
-color=0 rule=---
+color=0 rule=--- ui_cols=80
 get_field(){ cat "$base/config.json"; }
 show_name
 name_settings <<'INPUT' || exit 1
@@ -75,14 +74,14 @@ y
 INPUT
 [ ! -e "$alias_file" ] || exit 7
 show_name
-echo unused >"$legacy_name_file"
-name_settings <<'INPUT' || exit 8
-3
-y
-INPUT
-[ ! -e "$legacy_name_file" ] && [ ! -e "$tmp/touched" ] && [ "$(get_field)" = original ] || exit 9
+[ ! -e "$tmp/touched" ] && [ "$(get_field)" = original ] || exit 9
 '''
 r=sp.run(['C:/Program Files/Git/bin/bash.exe','--posix','-s'],input=(s.rsplit('\nmain',1)[0]+'\n'+fixture).encode(),capture_output=True)
 out=r.stdout.decode()
-assert not r.returncode and not r.stderr and '节点名称    义乌家里' in out and out.count('节点名称    original')>=3,(r.returncode,r.stderr,out[-400:])
-print('Display alias, cancellation, reset, no restart and old credential cleanup OK')
+assert not r.returncode and not r.stderr and '节点名称    义乌家里' in out and out.count('节点名称    original')==2 and '当前名称    义乌家里' in out and '[3]' not in out,(r.returncode,r.stderr,out[-400:])
+print('Display alias, cancellation, reset, no restart and menu options OK')
+
+import unicodedata
+frame=[line.split("'")[-2] for line in Path('tailnet.sh').read_text(encoding='utf8').splitlines() if any(c in line for c in '╔║╚')]
+assert [sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in line) for line in frame]==[42]*3
+print('Title alignment OK')
