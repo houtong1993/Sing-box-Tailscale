@@ -40,7 +40,7 @@ fetch() {
 }
 fetch tailnet.sha256
 fetch tailnet.sh
-( cd "$d" && [ "$(sha256sum tailnet.sh)" = "$(cat tailnet.sha256)" ] ) || { echo 'SHA256 mismatch' >&2; exit 1; }
+( cd "$d" && actual=$(sha256sum tailnet.sh) && expected=$(cat tailnet.sha256) && [ "${actual%% *}" = "${expected%% *}" ] ) || { echo 'SHA256 mismatch' >&2; exit 1; }
 sh -n "$d/tailnet.sh"
 sh "$d/tailnet.sh" --self-test
 if [ -f tailnet.sh ]; then
