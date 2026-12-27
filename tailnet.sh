@@ -1,13 +1,52 @@
 #!/bin/sh
-# iStoreOS · Sing-box + Tailscale   1.3
+# iStoreOS · Sing-box + Tailscale   1.3.1
 set -u
 set -f
 umask 077
 base=/etc/sing-box-tailscale
 init=/etc/init.d/sing-box-tailscale
 say() { printf '%s\n' "$*"; }
-ask() { printf '%s' "$1"; IFS= read -r answer || exit 0; }
-confirm() { ask "$1 输入 y 确认，回车取消 > "; case "$answer" in y|Y) return 0;; *) say '已取消。'; return 1;; esac; }
+paint() {
+    if [ "${color:-0}" = 1 ]; then
+        printf '\033[%sm%s\033[0m' "$1" "$2"
+    else
+        printf '%s' "$2"
+    fi
+}
+notice() { paint "$1" "  $2"; printf '\n'; }
+ask() { paint '1;36' "$1"; IFS= read -r answer || exit 0; }
+# Only redraw interactive terminals. Keep redirected output as a plain transcript.
+screen() {
+    ui_cols=${COLUMNS:-40}
+    ui_rows=${LINES:-24}
+    if [ "$interactive" = 1 ]; then
+        set -- $(stty size 2>/dev/null || :)
+        if [ "$#" = 2 ]; then ui_rows=$1; ui_cols=$2; fi
+        printf '\033[2J\033[H'
+    fi
+    case "$ui_cols" in ''|0|*[!0-9]*) ui_cols=40;; esac
+    case "$ui_rows" in ''|0|*[!0-9]*) ui_rows=24;; esac
+    if [ "$ui_cols" -ge 46 ]; then
+        rule='──────────────────────────────────────────'
+    elif [ "$ui_cols" -ge 36 ]; then
+        rule='────────────────────────────────'
+    else
+        rule='──────────────────────'
+    fi
+}
+divider() { notice '36' "$rule"; }
+heading() {
+    if [ "$ui_cols" -ge 46 ]; then
+        notice '1;36' "───────────────  $1  ───────────────"
+    else
+        notice '1;36' "──  $1  ──"
+    fi
+}
+pause_result() {
+    if [ "$interactive" = 1 ]; then ask '  按回车继续 › '; fi
+}
+gap() { if [ "$ui_rows" -ge 27 ]; then say ''; fi; }
+confirm() { ask "$1 输入 y 确认，回车取消 > "; case "$answer" in y|Y) return 0;; *) notice 93 '已取消。'; return 1;; esac; }
 ready() { [ -f "$base/config.json" ] && [ -x "$init" ] || { say '还没有专用网关，请先选 1。'; return 1; }; }
 no_routes() {
     if [ -e "$base/site-route-backup" ]; then
@@ -38,9 +77,9 @@ install_gateway() {
     LAN_NETWORK="$lan" ROUTER_IP="$ip" NODE_NAME="$node" AUTH_WAIT=300 sh "$tmp/g" --tailnet
     rc=$?
     case "$rc" in
-        0) say '网关配置完成。请记录上方备份路径。远端访问选 2，本地访问选 3，路由权限选 4。';;
+        0) notice 92 '网关配置完成。请记录上方备份路径。远端访问选 2，本地访问选 3，路由权限选 4。';;
         2) say '授权可能尚未完成，核对上方提示，授权后重新选 1。';;
-        *) say '安装未完成，请检查上方报错和备份路径。';;
+        *) notice 91 '安装未完成，请检查上方报错和备份路径。';;
     esac
 }
 get_field() {
@@ -77,14 +116,23 @@ UCODE
     TN_WEB=$1 TN_SSH=$2 TN_SHARE=$3 TN_HOSTS=$TN_PREV
     export TN_EXPECT TN_WEB TN_SSH TN_SHARE TN_HOSTS TN_PREV
 }
+permission() {
+    printf '  %s' "$1"
+    if [ "$2" = 1 ]; then notice 92 '● 已开启'; else notice 90 '○ 已关闭'; fi
+}
 summary() {
-    case "$TN_SHARE" in off) label=全部关闭;; list) label=指定开放;; all) label=全部开放;; esac
-    w=关闭 h=关闭
-    if [ "$TN_WEB" = 1 ]; then w=开启; fi
-    if [ "$TN_SSH" = 1 ]; then h=开启; fi
     set -- $TN_HOSTS
-    say "  本地访问  $label   指定名单 $# 台"
-    say "  网页管理（LuCI）$w    SSH $h"
+    printf '  本地访问    '
+    case "$TN_SHARE" in
+        off) paint 90 '○ 已关闭';;
+        list) paint 92 '● 指定开放';;
+        all) paint 93 '● 全部开放';;
+    esac
+    if [ "$ui_cols" -ge 40 ]; then printf '  名单 %s 台' "$#"
+    else printf '\n  指定名单    %s 台' "$#"; fi
+    printf '\n'
+    permission '网页管理  ' "$TN_WEB"
+    permission 'SSH 管理  ' "$TN_SSH"
 }
 access() {
     case "$1" in
@@ -117,56 +165,64 @@ access() {
     say '拟应用的配置'
     summary
     numbered "$TN_HOSTS"
-    if [ "$TN_SHARE" = all ]; then say '注意，全部开放模式不受指定名单限制。'; fi
-    if [ "$TN_SSH" = 1 ]; then say '内置 SSH 要求专用服务以 root 运行，请核对 SSH 策略。'; fi
+    if [ "$TN_SHARE" = all ]; then notice 93 '注意，全部开放模式不受指定名单限制。'; fi
+    if [ "$TN_SSH" = 1 ]; then notice 93 '内置 SSH 要求专用服务以 root 运行，请核对 SSH 策略。'; fi
     lan_params || return
     set -- --lan-network "$lan"
     if [ -n "$ip" ]; then set -- "$@" --router-ip "$ip"; fi
     sh "$tmp/r" --check "$@" || return 1
     confirm '确认以上权限及名单变更并重启专用服务？远程连接可能中断。' || return
-    sh "$tmp/r" "$@"
+    sh "$tmp/r" "$@" || return 1
+    notice 92 '✓ 权限配置已核对完成。'
 }
 submenu() {
     ready || return
     while :; do
-        say '  ─────────────────────────────────────'
+        screen
         case "$1" in
             2)
-                say '  远端访问管理（本地 → 远端）'
+                notice '1;92' '远端访问管理'
+                say '  本地 → 远端'
+                divider
                 menu_line 92 1 添加远端设备 84
-                menu_line 93 2 按序号删除远端设备 221
+                menu_line 91 2 按序号删除远端设备 203
                 menu_line 96 3 查看远端设备名单 81
                 menu_line 91 4 清空远端设备名单 203;;
             3|4)
                 load_access || { say '无法读取权限配置，请检查 hosts 名单和发布路由是否一致。'; return 1; }
-                summary
                 if [ "$1" = 3 ]; then
-                    say '  本地访问管理（远端 → 本地）'
+                    notice '1;93' '本地访问管理'
+                    say '  远端 → 本地'
+                    divider; summary; divider
                     menu_line 93 1 开放全部本地设备 221
-                    menu_line 92 2 添加本地设备并指定开放 84
-                    menu_line 93 3 按序号删除指定设备 221
+                    menu_line 92 2 添加设备并指定开放 84
+                    menu_line 91 3 按序号删除指定设备 203
                     menu_line 96 4 查看指定名单 81
-                    menu_line 94 5 关闭全部本地访问（保留名单） 111
+                    menu_line 94 5 关闭访问（保留名单） 111
                     menu_line 92 6 恢复指定开放 84
-                    menu_line 91 7 清空指定名单并关闭本地访问 203
+                    menu_line 91 7 清空名单并关闭访问 203
                 else
-                    say '  路由访问权限管理（仅通过 Tailscale）'
+                    notice '1;95' '路由访问权限管理'
+                    say '  仅通过 Tailscale'
+                    divider; summary; divider
                     menu_line 92 1 开启网页管理（LuCI） 84
                     menu_line 93 2 关闭网页管理（LuCI） 221
-                    menu_line 92 3 开启内置SSH管理 84
-                    menu_line 93 4 关闭内置SSH管理 221
+                    menu_line 92 3 '开启内置 SSH' 84
+                    menu_line 93 4 '关闭内置 SSH' 221
                 fi;;
         esac
+        divider
         menu_line 90 0 返回主菜单 249
-        ask '  请选择 > '
+        ask '  请选择操作 › '
         case "$1:$answer" in
             *:0) return 0;;
             2:1) routes 2;; 2:2) routes 3;; 2:3) routes 4;; 2:4) routes 7;;
             3:1) access all;; 3:2) access add;; 3:3) access del;; 3:4) access show;;
             3:5) access off;; 3:6) access list;; 3:7) access clear;;
             4:1) access w1;; 4:2) access w0;; 4:3) access h1;; 4:4) access h0;;
-            *) say '请输入菜单数字。';;
-        esac || say '操作未完成。'
+            *) notice 93 '请输入菜单中的数字。';;
+        esac || notice 91 '操作未完成，请核对上方提示。'
+        pause_result
     done
 }
 numbered() {
@@ -212,7 +268,7 @@ routes() {
         confirm '名单对整个本地 LAN 生效。确定应用并重启专用服务？' || return
         MENU_EXPECT="$old" sh "$tmp/s" --apply "$@" || return 1
     fi
-    say '名单操作完成。请从使用本机作网关的 Wi-Fi 设备测试实际服务端口。'
+    notice 92 '名单操作完成。请从使用本机作网关的 Wi-Fi 设备测试实际服务端口。'
 }
 # Keep the menu readable on a 24-line terminal, including without ANSI.
 menu_line() {
@@ -236,50 +292,75 @@ draw_menu() {
             state=未运行; tone=31
         fi
     fi
-    if [ "$color" = 1 ]; then
-        printf '\n  \033[1;36msing-box  /  Tailscale 组网管理\033[0m    \033[1;%sm%s\033[0m\n' "$tone" "$state"
+    screen
+    if [ "$ui_cols" -ge 46 ]; then
+        notice '1;36' '╔════════════════════════════════════════╗'
+        notice '1;36' '║          Sing-box · Tailscale          ║'
+        notice '1;36' '║        智能组网管理中心   v1.3.1       ║'
+        notice '1;36' '╚════════════════════════════════════════╝'
     else
-        printf '\n  sing-box  /  Tailscale 组网管理    %s\n' "$state"
+        notice '1;36' 'Sing-box · Tailscale'
+        notice 96 '组网管理  v1.3.1'
+        divider
     fi
-    say '  ─────────────────────────────────────'
-    if [ -f "$base/config.json" ] && load_access; then
-        say "  组网节点  $(get_field '@.endpoints[0].hostname')"
-        count=0
-        if [ -d "$base/site-route-backup" ]; then
-            set -- $(get_field '@.route.rules[0].ip_cidr[*]')
-            count=$#
+    printf '  服务状态  '
+    notice "$tone" "● $state"
+    if [ -f "$base/config.json" ]; then
+        printf '  节点名称    %s\n' "$(get_field '@.endpoints[0].hostname')"
+        heading 访问概览
+        if load_access; then
+            count=0
+            if [ -d "$base/site-route-backup" ]; then
+                set -- $(get_field '@.route.rules[0].ip_cidr[*]')
+                count=$#
+            fi
+            notice 92 "远端访问    已添加 $count 项"
+            summary
+        else
+            notice 91 '权限配置读取失败'
         fi
-        say "  远端访问  $count 项"
-        summary
     fi
+    heading 功能菜单
     menu_line 96 1 "$setup" 81
-    menu_line 92 2 远端访问管理 84
-    menu_line 93 3 本地访问管理 221
+    gap
+    if [ "$ui_cols" -ge 40 ]; then
+        menu_line 92 2 '远端访问管理    本地 → 远端' 84
+        gap
+        menu_line 93 3 '本地访问管理    远端 → 本地' 221
+    else
+        menu_line 92 2 远端访问管理 84
+        gap
+        menu_line 93 3 本地访问管理 221
+    fi
+    gap
     menu_line 95 4 路由访问权限管理 213
+    gap
     menu_line 36 5 查看服务状态 45
-    say '  ─────────────────────────────────────'
-    menu_line 90 0 '退出' 249
-    say ''
+    divider
+    menu_line 90 0 退出 249
+    notice 93 '本地操作，安装前请备份。'
+    notice 93 '重启可能中断远程连接。'
 }
 main() {
-    color=0
-    if [ -t 1 ] && [ "${TERM:-}" != dumb ] && [ -z "${NO_COLOR:-}" ]; then color=1; fi
-    say '请在本地 LAN 操作，首次安装前请备份。'
-    say '变更会重启专用服务，远程连接可能中断。'
+    color=0 interactive=0
+    if [ -t 0 ] && [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ -z "${NO_COLOR:-}" ]; then
+        color=1 interactive=1
+    fi
     while :; do
         draw_menu
-        ask '  请选择 [0-5] > '
+        ask '  请选择操作 [0-5] › '
         case "$answer" in
             1) install_gateway;;
-            2|3|4) submenu "$answer";;
+            2|3|4) if submenu "$answer"; then continue; else notice 91 '无法打开菜单。'; fi;;
             5) if ready; then
                    "$init" status
                    say "  发布路由  $(get_field '@.endpoints[0].advertise_routes[*]')"
                    nft list chain inet istoreos_tailnet_http transparent
                fi;;
             0) exit 0;;
-            *) say '请输入菜单数字。';;
-        esac || say '操作未完成，请核对上方信息。'
+            *) notice 93 '请输入菜单中的数字。';;
+        esac || notice 91 '操作未完成，请核对上方信息。'
+        pause_result
     done
 }
 case "${1:-}" in
