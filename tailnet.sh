@@ -1,5 +1,5 @@
 #!/bin/sh
-# iStoreOS · Sing-box + Tailscale   1.1
+# iStoreOS · Sing-box + Tailscale   1.2
 set -u
 set -f
 umask 077
@@ -107,7 +107,11 @@ routes() {
 # Keep the menu readable on a 24-line terminal, including without ANSI.
 menu_line() {
     if [ "$color" = 1 ]; then
-        printf '  \033[1;%sm[%s]\033[0m  %s\n' "$1" "$2" "$3"
+        shade=$1
+        case "${TERM:-}" in
+            *256color*|*truecolor*|*direct*) shade="38;5;$4" ;;
+        esac
+        printf '  \033[%sm[%s]  %s\033[0m\n' "$shade" "$2" "$3"
     else
         printf '  [%s]  %s\n' "$2" "$3"
     fi
@@ -128,23 +132,23 @@ draw_menu() {
         printf '\n  iStoreOS  /  Tailscale 网关    %s\n' "$state"
     fi
     say '  ─────────────────────────────────────'
-    menu_line 36 1 "$setup"
+    menu_line 96 1 "$setup" 81
     say ''
-    menu_line 32 2 '添加远端设备'
+    menu_line 92 2 '添加远端设备' 84
     say ''
-    menu_line 33 3 '按序号删除设备'
+    menu_line 93 3 '按序号删除设备' 221
     say ''
-    menu_line 35 4 '查看设备名单'
+    menu_line 95 4 '查看设备名单' 213
     say ''
-    menu_line 94 5 '启用远程管理'
+    menu_line 94 5 '启用远程管理' 111
     say ''
-    menu_line 33 6 '撤销远程管理'
+    menu_line 33 6 '撤销远程管理' 215
     say ''
-    menu_line 31 7 '撤销全部名单'
+    menu_line 91 7 '撤销全部名单' 203
     say ''
-    menu_line 36 8 '查看服务状态'
+    menu_line 36 8 '查看服务状态' 45
     say '  ─────────────────────────────────────'
-    menu_line 37 0 '退出'
+    menu_line 90 0 '退出' 249
     say ''
 }
 main() {

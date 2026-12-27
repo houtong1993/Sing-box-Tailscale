@@ -22,3 +22,13 @@ for cmds,expected in [('2|192.0.2.50|y','CALL --apply 192.0.2.34/32 192.0.2.50')
  r=sp.run(['C:/Program Files/Git/bin/bash.exe','--posix','-c',"LIST='"+lst+"'\n"+s],input=(cmds.replace('|','\n')+'\n0\n').encode(),capture_output=True)
  assert r.returncode==0 and (expected.lstrip('!').encode() in r.stdout)!=expected.startswith('!'),(cmds,r.stderr,r.stdout.decode()[:600])
  print(cmds,'OK')
+import re
+source=Path('tailnet.sh').read_text(encoding='utf8').split('main() {')[0]
+for term in ['xterm','xterm-256color']:
+ def render(color):
+  return sp.check_output(['C:/Program Files/Git/bin/bash.exe','-c',source+f'init=/missing; TERM={term}; color={color}; draw_menu'],encoding='utf8')
+ raw=render(1)
+ rows=re.findall(r'^  \x1b\[([0-9;]+)m\[([0-9])\]  ([^\x1b\n]+)\x1b\[0m$',raw,re.M)
+ assert len(rows)==len(set(r[0] for r in rows))==9,rows
+ assert re.sub(r'\x1b\[[0-9;]*m','',raw)==render(0)
+ print(term,'9 full-color rows OK')
