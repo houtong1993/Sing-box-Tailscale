@@ -1,5 +1,5 @@
 #!/bin/sh
-# iStoreOS · Sing-box + Tailscale   1.3.1
+# iStoreOS · Sing-box + Tailscale   1.3.2
 set -u
 set -f
 umask 077
@@ -18,14 +18,12 @@ ask() { paint '1;36' "$1"; IFS= read -r answer || exit 0; }
 # Only redraw interactive terminals. Keep redirected output as a plain transcript.
 screen() {
     ui_cols=${COLUMNS:-40}
-    ui_rows=${LINES:-24}
     if [ "$interactive" = 1 ]; then
         set -- $(stty size 2>/dev/null || :)
-        if [ "$#" = 2 ]; then ui_rows=$1; ui_cols=$2; fi
+        if [ "$#" = 2 ]; then ui_cols=$2; fi
         printf '\033[2J\033[H'
     fi
     case "$ui_cols" in ''|0|*[!0-9]*) ui_cols=40;; esac
-    case "$ui_rows" in ''|0|*[!0-9]*) ui_rows=24;; esac
     if [ "$ui_cols" -ge 46 ]; then
         rule='──────────────────────────────────────────'
     elif [ "$ui_cols" -ge 36 ]; then
@@ -45,7 +43,6 @@ heading() {
 pause_result() {
     if [ "$interactive" = 1 ]; then ask '  按回车继续 › '; fi
 }
-gap() { if [ "$ui_rows" -ge 27 ]; then say ''; fi; }
 confirm() { ask "$1 输入 y 确认，回车取消 > "; case "$answer" in y|Y) return 0;; *) notice 93 '已取消。'; return 1;; esac; }
 ready() { [ -f "$base/config.json" ] && [ -x "$init" ] || { say '还没有专用网关，请先选 1。'; return 1; }; }
 no_routes() {
@@ -272,6 +269,7 @@ routes() {
 }
 # Keep the menu readable on a 24-line terminal, including without ANSI.
 menu_line() {
+    case "$2" in 0|1) ;; *) say '';; esac
     if [ "$color" = 1 ]; then
         shade=$1
         case "${TERM:-}" in
@@ -282,6 +280,99 @@ menu_line() {
         printf '  [%s]  %s\n' "$2" "$3"
     fi
 }
+# Display only. Never pass OAuth credentials in process arguments or to gateway scripts.
+name_file=/root/.tailnet-menu-name
+fetch_name() (
+    set +x
+    case "$1" in ''|*[!a-zA-Z0-9_-]*) return 1;; esac
+    case "$2" in ''|*[!a-zA-Z0-9_-]*) return 1;; esac
+    case "$3" in *[!a-zA-Z0-9_.~-]*) return 1;; tskey-client-?*) ;; *) return 1;; esac
+    token_json=$(printf 'client_id=%s&client_secret=%s&grant_type=client_credentials&scope=devices%%3Acore%%3Aread' "$2" "$3" |
+        curl -q -fs --connect-timeout 2 --max-time 3 --data-binary @- https://api.tailscale.com/api/v2/oauth/token) || return 1
+    bearer=$(printf '%s' "$token_json" | jsonfilter -e '@.access_token') || return 1
+    case "$bearer" in ''|*[!a-zA-Z0-9_.~-]*) return 1;; esac
+    device_json=$(printf 'Authorization: Bearer %s\n' "$bearer" |
+        curl -q -fs --connect-timeout 2 --max-time 3 -H @- "https://api.tailscale.com/api/v2/device/$1") || return 1
+    got_id=$(printf '%s' "$device_json" | jsonfilter -e '@.nodeId') || return 1
+    [ "$got_id" = "$1" ] || return 1
+    fqdn=$(printf '%s' "$device_json" | jsonfilter -e '@.name') || return 1
+    fqdn=${fqdn%.}
+    label=${fqdn%%.*}
+    suffix=$(get_field '@.dns.rules[0].domain_suffix[0]')
+    case "$label" in ''|-*|*-|*[!a-zA-Z0-9-]*) return 1;; esac
+    [ "${#label}" -le 63 ] && [ -n "$suffix" ] && [ "$fqdn" = "$label.${suffix#.}" ] || return 1
+    printf '%s\n' "$label"
+)
+saved_name() (
+    set +x
+    [ -f "$name_file" ] && [ ! -L "$name_file" ] || return 1
+    {
+        IFS= read -r sync_id && IFS= read -r sync_client && IFS= read -r sync_secret &&
+        IFS= read -r sync_local
+    } <"$name_file" || return 1
+    [ "$sync_local" = "$1" ] || return 1
+    fetch_name "$sync_id" "$sync_client" "$sync_secret"
+)
+show_name() {
+    local_name=$(get_field '@.endpoints[0].hostname')
+    if [ -f "$name_file" ]; then
+        if display_name=$(saved_name "$local_name" 2>/dev/null); then
+            notice 96 "节点名称    $display_name"
+        else
+            notice 93 '同步不可用，显示本地名称'
+        fi
+    fi
+    printf '  本地名称    %s\n' "$local_name"
+}
+name_settings() (
+    set +x
+    notice 96 '节点名称同步 · 仅影响菜单显示'
+    menu_line 92 1 '启用或更新只读查询' 84
+    menu_line 91 2 '关闭并移除本机凭据' 203
+    divider
+    menu_line 90 0 返回主菜单 249
+    ask '  请选择操作 › '
+    case "$answer" in
+        0) return 0;;
+        2) confirm '仅删除路由器上的同步凭据，云端凭据需另行撤销。' || return 0
+           rm -f "$name_file" || return 1
+           notice 92 '已关闭名称同步。'; return 0;;
+        1) ;;
+        *) notice 93 '无效选项。'; return 0;;
+    esac
+    ready || return 1
+    command -v curl >/dev/null && [ -t 0 ] || { notice 91 '需要 curl 和交互式 SSH。'; return 1; }
+    sync_local=$(get_field '@.endpoints[0].hostname')
+    [ -n "$sync_local" ] || return 1
+    say '请使用只授予 devices:core:read 的独立 OAuth 客户端。'
+    say '验证后凭据将保存在 /root/.tailnet-menu-name（权限 600）。'
+    ask 'Tailscale 设备详情中的 Node ID [回车取消] > '
+    sync_id=$answer
+    [ -n "$sync_id" ] || return 0
+    ask 'OAuth Client ID > '; sync_client=$answer
+    tty_saved=$(stty -g) || return 1
+    trap 'stty "$tty_saved" 2>/dev/null || :' EXIT
+    trap 'exit 1' HUP INT TERM
+    stty -echo || return 1
+    ask 'OAuth Client Secret（隐藏输入）> '
+    stty "$tty_saved" || return 1
+    trap - EXIT
+    printf '\n'
+    sync_secret=$answer
+    [ -n "$sync_secret" ] || return 0
+    if ! candidate=$(fetch_name "$sync_id" "$sync_client" "$sync_secret" 2>/dev/null); then
+        notice 91 '未能验证设备。请检查 Node ID、只读权限、网络及所属 Tailnet，原设置未更改。'
+        return 1
+    fi
+    confirm "管理端名称为 $candidate，本地名称为 $sync_local。确认是同一设备并保存？" || return 0
+    [ ! -L "$name_file" ] && [ ! -d "$name_file" ] || return 1
+    staging=$(mktemp "$name_file.XXXXXX") || return 1
+    trap 'rm -f "$staging"' EXIT
+    chmod 600 "$staging" &&
+        printf '%s\n' "$sync_id" "$sync_client" "$sync_secret" "$sync_local" >"$staging" &&
+        mv -f "$staging" "$name_file" || return 1
+    notice 92 '已启用。重新进入主菜单时查询最新名称。'
+)
 draw_menu() {
     state=未安装; tone=33; setup=安装网关
     if [ -x "$init" ]; then
@@ -295,18 +386,17 @@ draw_menu() {
     screen
     if [ "$ui_cols" -ge 46 ]; then
         notice '1;36' '╔════════════════════════════════════════╗'
-        notice '1;36' '║          Sing-box · Tailscale          ║'
-        notice '1;36' '║        智能组网管理中心   v1.3.1       ║'
+        notice '1;36' '║   Sing-box · Tailscale 组网  v1.3.2  ║'
         notice '1;36' '╚════════════════════════════════════════╝'
     else
         notice '1;36' 'Sing-box · Tailscale'
-        notice 96 '组网管理  v1.3.1'
+        notice 96 '组网管理  v1.3.2'
         divider
     fi
     printf '  服务状态  '
     notice "$tone" "● $state"
     if [ -f "$base/config.json" ]; then
-        printf '  节点名称    %s\n' "$(get_field '@.endpoints[0].hostname')"
+        show_name
         heading 访问概览
         if load_access; then
             count=0
@@ -322,24 +412,19 @@ draw_menu() {
     fi
     heading 功能菜单
     menu_line 96 1 "$setup" 81
-    gap
     if [ "$ui_cols" -ge 40 ]; then
         menu_line 92 2 '远端访问管理    本地 → 远端' 84
-        gap
         menu_line 93 3 '本地访问管理    远端 → 本地' 221
     else
         menu_line 92 2 远端访问管理 84
-        gap
         menu_line 93 3 本地访问管理 221
     fi
-    gap
     menu_line 95 4 路由访问权限管理 213
-    gap
     menu_line 36 5 查看服务状态 45
+    menu_line 96 6 节点名称同步 81
     divider
     menu_line 90 0 退出 249
-    notice 93 '本地操作，安装前请备份。'
-    notice 93 '重启可能中断远程连接。'
+    notice 93 '先备份，重启可能断线。'
 }
 main() {
     color=0 interactive=0
@@ -348,9 +433,10 @@ main() {
     fi
     while :; do
         draw_menu
-        ask '  请选择操作 [0-5] › '
+        ask '  请选择操作 [0-6] › '
         case "$answer" in
             1) install_gateway;;
+            6) screen; name_settings;;
             2|3|4) if submenu "$answer"; then continue; else notice 91 '无法打开菜单。'; fi;;
             5) if ready; then
                    "$init" status
