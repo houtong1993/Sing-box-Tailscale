@@ -1,5 +1,5 @@
 #!/bin/sh
-# iStoreOS · Sing-box + Tailscale   1.2
+# iStoreOS · Sing-box + Tailscale   1.3
 set -u
 set -f
 umask 077
@@ -11,7 +11,7 @@ confirm() { ask "$1 输入 y 确认，回车取消 > "; case "$answer" in y|Y) r
 ready() { [ -f "$base/config.json" ] && [ -x "$init" ] || { say '还没有专用网关，请先选 1。'; return 1; }; }
 no_routes() {
     if [ -e "$base/site-route-backup" ]; then
-        say '请先选 4 保存名单，再选 7 撤销名单。操作结束后选 2 加回。'
+        say '重新配置前请先记录远端名单并在远端访问管理中清空。'
         return 1
     fi
 }
@@ -24,7 +24,7 @@ lan_params() {
 install_gateway() {
     no_routes || return
     if [ -e "$base/native-access-backup" ] || [ -e "$base/remote-access-backup.json" ]; then
-        say '已配置远程管理，请先核实版本并撤销远程管理。'; return
+        say '请先关闭网页、SSH 和本地访问，记录并清空本地名单。旧版配置请先核实备份。'; return
     fi
     if [ -f "$base/config.json" ]; then
         confirm '已存在网关。只加设备请选 2。确定重新配置？' || return
@@ -38,26 +38,136 @@ install_gateway() {
     LAN_NETWORK="$lan" ROUTER_IP="$ip" NODE_NAME="$node" AUTH_WAIT=300 sh "$tmp/g" --tailnet
     rc=$?
     case "$rc" in
-        0) say '网关配置完成。请记录上方备份路径。需要远程管理先选 5，只访问异地设备直接选 2。';;
+        0) say '网关配置完成。请记录上方备份路径。远端访问选 2，本地访问选 3，路由权限选 4。';;
         2) say '授权可能尚未完成，核对上方提示，授权后重新选 1。';;
         *) say '安装未完成，请检查上方报错和备份路径。';;
     esac
 }
-remote() {
-    ready && no_routes || return
-    lan_params || return
-    set -- "$1" --lan-network "$lan"
-    if [ -n "$ip" ]; then set -- "$@" --router-ip "$ip"; fi
-    action=$1; shift
-    if [ "$action" = 6 ]; then
-        confirm '撤销远程管理并重启专用服务，可能断开远程连接。' || return
-        sh "$tmp/r" --rollback "$@" && say '已撤销。请核对控制台中的子网审批和访问策略。'
-    else
-        say '此操作会以 root 运行专用服务，同时启用 LuCI 访问、内置 SSH 和本地子网发布。'
-        sh "$tmp/r" --check "$@" || return 1
-        confirm '已核对访问策略，确定启用并重启专用服务？' || return
-        sh "$tmp/r" "$@" && say '配置完成。按需审批本地网段，SSH 另需授权规则。'
+get_field() {
+    jsonfilter -i "$base/config.json" -e "$1" 2>/dev/null || :
+}
+load_access() {
+    TN_EXPECT=$(sha256sum "$base/config.json") || return 1
+    TN_PREV=
+    if [ -f "$base/native-access-backup/hosts" ]; then
+        TN_PREV=$(cat "$base/native-access-backup/hosts") || return 1
     fi
+    flags=$(ucode - "$base/config.json" "$TN_PREV" <<'UCODE'
+import { readfile } from "fs";
+const c = json(readfile(ARGV[0]));
+const ep = c.endpoints?.[0];
+if (ep?.tag != "ts-ep" || type(c.outbounds) != "array") exit(1);
+const web = length(filter(c.outbounds, o => o.tag == "istoreos-tailnet-luci"));
+const routes = ep.advertise_routes ?? [];
+if (type(routes) != "array") exit(1);
+let share = "off";
+if (length(routes)) {
+    if (length(routes) == 1 && !match(routes[0], /\/32$/)) share = "all";
+    else {
+        if (!length(ARGV[1]) || join(" ", map(split(ARGV[1], " "), ip => ip + "/32")) != join(" ", routes))
+            exit(1);
+        share = "list";
+    }
+}
+printf("%d %d %s\n", web ? 1 : 0, ep.ssh_server?.enabled ? 1 : 0, share);
+UCODE
+    ) || return 1
+    set -- $flags
+    [ "$#" = 3 ] || return 1
+    TN_WEB=$1 TN_SSH=$2 TN_SHARE=$3 TN_HOSTS=$TN_PREV
+    export TN_EXPECT TN_WEB TN_SSH TN_SHARE TN_HOSTS TN_PREV
+}
+summary() {
+    case "$TN_SHARE" in off) label=全部关闭;; list) label=指定开放;; all) label=全部开放;; esac
+    w=关闭 h=关闭
+    if [ "$TN_WEB" = 1 ]; then w=开启; fi
+    if [ "$TN_SSH" = 1 ]; then h=开启; fi
+    set -- $TN_HOSTS
+    say "  本地访问  $label   指定名单 $# 台"
+    say "  网页管理（LuCI）$w    SSH $h"
+}
+access() {
+    case "$1" in
+        w1) TN_WEB=1;; w0) TN_WEB=0;; h1) TN_SSH=1;; h0) TN_SSH=0;;
+        all) TN_SHARE=all;;
+        off) TN_SHARE=off;;
+        list) [ -n "$TN_HOSTS" ] || { say '请先添加设备。'; return; }; TN_SHARE=list;;
+        show) numbered "$TN_HOSTS"; return;;
+        add)
+            ask '本地设备 IPv4，多项空格分隔，添加后切换到指定开放 > '
+            case "$answer" in *[!0-9.\ ]*) say '仅支持 IPv4 主机。'; return;; esac
+            set -- $answer
+            [ "$#" -gt 0 ] || return 0
+            TN_HOSTS="${TN_HOSTS:+$TN_HOSTS }$*"
+            TN_SHARE=list;;
+        del)
+            numbered "$TN_HOSTS"
+            ask '删除序号 [回车取消] > '
+            i=0 next= found=0
+            for addr in $TN_HOSTS; do
+                i=$((i+1))
+                if [ "$i" = "$answer" ]; then found=1; else next="${next:+$next }$addr"; fi
+            done
+            [ "$found" = 1 ] || { say '未删除。'; return; }
+            TN_HOSTS=$next
+            if [ -z "$next" ] && [ "$TN_SHARE" = list ]; then TN_SHARE=off; fi;;
+        clear) TN_HOSTS=; TN_SHARE=off;;
+    esac
+    TN_ACTION=$1; export TN_ACTION
+    say '拟应用的配置'
+    summary
+    numbered "$TN_HOSTS"
+    if [ "$TN_SHARE" = all ]; then say '注意，全部开放模式不受指定名单限制。'; fi
+    if [ "$TN_SSH" = 1 ]; then say '内置 SSH 要求专用服务以 root 运行，请核对 SSH 策略。'; fi
+    lan_params || return
+    set -- --lan-network "$lan"
+    if [ -n "$ip" ]; then set -- "$@" --router-ip "$ip"; fi
+    sh "$tmp/r" --check "$@" || return 1
+    confirm '确认以上权限及名单变更并重启专用服务？远程连接可能中断。' || return
+    sh "$tmp/r" "$@"
+}
+submenu() {
+    ready || return
+    while :; do
+        say '  ─────────────────────────────────────'
+        case "$1" in
+            2)
+                say '  远端访问管理（本地 → 远端）'
+                menu_line 92 1 添加远端设备 84
+                menu_line 93 2 按序号删除远端设备 221
+                menu_line 96 3 查看远端设备名单 81
+                menu_line 91 4 清空远端设备名单 203;;
+            3|4)
+                load_access || { say '无法读取权限配置，请检查 hosts 名单和发布路由是否一致。'; return 1; }
+                summary
+                if [ "$1" = 3 ]; then
+                    say '  本地访问管理（远端 → 本地）'
+                    menu_line 93 1 开放全部本地设备 221
+                    menu_line 92 2 添加本地设备并指定开放 84
+                    menu_line 93 3 按序号删除指定设备 221
+                    menu_line 96 4 查看指定名单 81
+                    menu_line 94 5 关闭全部本地访问（保留名单） 111
+                    menu_line 92 6 恢复指定开放 84
+                    menu_line 91 7 清空指定名单并关闭本地访问 203
+                else
+                    say '  路由访问权限管理（仅通过 Tailscale）'
+                    menu_line 92 1 开启网页管理（LuCI） 84
+                    menu_line 93 2 关闭网页管理（LuCI） 221
+                    menu_line 92 3 开启内置SSH管理 84
+                    menu_line 93 4 关闭内置SSH管理 221
+                fi;;
+        esac
+        menu_line 90 0 返回主菜单 249
+        ask '  请选择 > '
+        case "$1:$answer" in
+            *:0) return 0;;
+            2:1) routes 2;; 2:2) routes 3;; 2:3) routes 4;; 2:4) routes 7;;
+            3:1) access all;; 3:2) access add;; 3:3) access del;; 3:4) access show;;
+            3:5) access off;; 3:6) access list;; 3:7) access clear;;
+            4:1) access w1;; 4:2) access w0;; 4:3) access h1;; 4:4) access h0;;
+            *) say '请输入菜单数字。';;
+        esac || say '操作未完成。'
+    done
 }
 numbered() {
     if [ -z "$1" ]; then say '  （空）'; return; fi
@@ -127,26 +237,26 @@ draw_menu() {
         fi
     fi
     if [ "$color" = 1 ]; then
-        printf '\n  \033[1;36miStoreOS  /  Tailscale 网关\033[0m    \033[1;%sm%s\033[0m\n' "$tone" "$state"
+        printf '\n  \033[1;36msing-box  /  Tailscale 组网管理\033[0m    \033[1;%sm%s\033[0m\n' "$tone" "$state"
     else
-        printf '\n  iStoreOS  /  Tailscale 网关    %s\n' "$state"
+        printf '\n  sing-box  /  Tailscale 组网管理    %s\n' "$state"
     fi
     say '  ─────────────────────────────────────'
+    if [ -f "$base/config.json" ] && load_access; then
+        say "  组网节点  $(get_field '@.endpoints[0].hostname')"
+        count=0
+        if [ -d "$base/site-route-backup" ]; then
+            set -- $(get_field '@.route.rules[0].ip_cidr[*]')
+            count=$#
+        fi
+        say "  远端访问  $count 项"
+        summary
+    fi
     menu_line 96 1 "$setup" 81
-    say ''
-    menu_line 92 2 '添加远端设备' 84
-    say ''
-    menu_line 93 3 '按序号删除设备' 221
-    say ''
-    menu_line 95 4 '查看设备名单' 213
-    say ''
-    menu_line 94 5 '启用远程管理' 111
-    say ''
-    menu_line 33 6 '撤销远程管理' 215
-    say ''
-    menu_line 91 7 '撤销全部名单' 203
-    say ''
-    menu_line 36 8 '查看服务状态' 45
+    menu_line 92 2 远端访问管理 84
+    menu_line 93 3 本地访问管理 221
+    menu_line 95 4 路由访问权限管理 213
+    menu_line 36 5 查看服务状态 45
     say '  ─────────────────────────────────────'
     menu_line 90 0 '退出' 249
     say ''
@@ -158,14 +268,13 @@ main() {
     say '变更会重启专用服务，远程连接可能中断。'
     while :; do
         draw_menu
-        ask '  请选择 [0-8] > '
+        ask '  请选择 [0-5] > '
         case "$answer" in
             1) install_gateway;;
-            2|3|4|7) routes "$answer";;
-            5|6) remote "$answer";;
-            8) if ready; then
+            2|3|4) submenu "$answer";;
+            5) if ready; then
                    "$init" status
-                   if [ -d "$base/native-access-backup" ]; then say '检测到远程管理配置备份。'; fi
+                   say "  发布路由  $(get_field '@.endpoints[0].advertise_routes[*]')"
                    nft list chain inet istoreos_tailnet_http transparent
                fi;;
             0) exit 0;;

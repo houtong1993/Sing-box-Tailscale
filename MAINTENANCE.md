@@ -8,6 +8,10 @@ BAT 从自身读取 PowerShell，按自身路径找清单。按 9 时，路由�
 
 ## 运维顺序
 
-安装顺序为基础网关 → 可选远程管理 → 可选名单。改下层前逆序撤销上层。只改名单无需重装，变更前后核对菜单 4。菜单 7 撤销全部名单，恢复首次应用前的配置。菜单 6 撤销远程管理。基础安装无通用卸载，保留 LuCI 备份、DNS 配置和安装输出的备份路径。不要直接删除 /etc/sing-box-tailscale/state。配置漂移时先比对备份，不强行覆盖。
+权限和名单可独立修改。native-access-backup/hosts 保存指定 IPv4。更改权限时先从 site-route-backup/before.json 读取不含附加远端规则的配置，再重建权限并重新插入远端规则，同步更新两层快照。重新安装基础网关前须记录并清空名单、关闭权限。
+
+基础安装无通用卸载，保留 LuCI 备份、DNS 配置和安装输出的备份路径。不要直接删除 /etc/sing-box-tailscale/state。配置漂移时先比对备份，不强行覆盖。
 
 故障时检查 /etc/init.d/sing-box-tailscale status 和 nft list chain inet istoreos_tailnet_http transparent。计数不动先核对客户端网关、接口和目标。计数增加仍超时先核对异地路由、权限及服务。验收时测试实际 TCP/UDP 服务、普通上网、DNS 和本地管理。不要用 ping 代替应用测试。
+
+已有托管配置请使用菜单操作。底层 remote 脚本不带参数会在未托管网关上同时启用三项权限。已有配置时禁止直接重复应用，保存了本地名单时也禁止直接回滚。切换 LAN 前先关闭本地访问。重新探测 LuCI 监听端口可再次选择开启网页管理。

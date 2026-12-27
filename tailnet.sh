@@ -1,5 +1,5 @@
 #!/bin/sh
-# iStoreOS · Sing-box + Tailscale   1.2
+# iStoreOS · Sing-box + Tailscale   1.3
 set -u
 set -f
 umask 077
@@ -11,7 +11,7 @@ confirm() { ask "$1 输入 y 确认，回车取消 > "; case "$answer" in y|Y) r
 ready() { [ -f "$base/config.json" ] && [ -x "$init" ] || { say '还没有专用网关，请先选 1。'; return 1; }; }
 no_routes() {
     if [ -e "$base/site-route-backup" ]; then
-        say '请先选 4 保存名单，再选 7 撤销名单。操作结束后选 2 加回。'
+        say '重新配置前请先记录远端名单并在远端访问管理中清空。'
         return 1
     fi
 }
@@ -24,7 +24,7 @@ lan_params() {
 install_gateway() {
     no_routes || return
     if [ -e "$base/native-access-backup" ] || [ -e "$base/remote-access-backup.json" ]; then
-        say '已配置远程管理，请先核实版本并撤销远程管理。'; return
+        say '请先关闭网页、SSH 和本地访问，记录并清空本地名单。旧版配置请先核实备份。'; return
     fi
     if [ -f "$base/config.json" ]; then
         confirm '已存在网关。只加设备请选 2。确定重新配置？' || return
@@ -38,26 +38,136 @@ install_gateway() {
     LAN_NETWORK="$lan" ROUTER_IP="$ip" NODE_NAME="$node" AUTH_WAIT=300 sh "$tmp/g" --tailnet
     rc=$?
     case "$rc" in
-        0) say '网关配置完成。请记录上方备份路径。需要远程管理先选 5，只访问异地设备直接选 2。';;
+        0) say '网关配置完成。请记录上方备份路径。远端访问选 2，本地访问选 3，路由权限选 4。';;
         2) say '授权可能尚未完成，核对上方提示，授权后重新选 1。';;
         *) say '安装未完成，请检查上方报错和备份路径。';;
     esac
 }
-remote() {
-    ready && no_routes || return
-    lan_params || return
-    set -- "$1" --lan-network "$lan"
-    if [ -n "$ip" ]; then set -- "$@" --router-ip "$ip"; fi
-    action=$1; shift
-    if [ "$action" = 6 ]; then
-        confirm '撤销远程管理并重启专用服务，可能断开远程连接。' || return
-        sh "$tmp/r" --rollback "$@" && say '已撤销。请核对控制台中的子网审批和访问策略。'
-    else
-        say '此操作会以 root 运行专用服务，同时启用 LuCI 访问、内置 SSH 和本地子网发布。'
-        sh "$tmp/r" --check "$@" || return 1
-        confirm '已核对访问策略，确定启用并重启专用服务？' || return
-        sh "$tmp/r" "$@" && say '配置完成。按需审批本地网段，SSH 另需授权规则。'
+get_field() {
+    jsonfilter -i "$base/config.json" -e "$1" 2>/dev/null || :
+}
+load_access() {
+    TN_EXPECT=$(sha256sum "$base/config.json") || return 1
+    TN_PREV=
+    if [ -f "$base/native-access-backup/hosts" ]; then
+        TN_PREV=$(cat "$base/native-access-backup/hosts") || return 1
     fi
+    flags=$(ucode - "$base/config.json" "$TN_PREV" <<'UCODE'
+import { readfile } from "fs";
+const c = json(readfile(ARGV[0]));
+const ep = c.endpoints?.[0];
+if (ep?.tag != "ts-ep" || type(c.outbounds) != "array") exit(1);
+const web = length(filter(c.outbounds, o => o.tag == "istoreos-tailnet-luci"));
+const routes = ep.advertise_routes ?? [];
+if (type(routes) != "array") exit(1);
+let share = "off";
+if (length(routes)) {
+    if (length(routes) == 1 && !match(routes[0], /\/32$/)) share = "all";
+    else {
+        if (!length(ARGV[1]) || join(" ", map(split(ARGV[1], " "), ip => ip + "/32")) != join(" ", routes))
+            exit(1);
+        share = "list";
+    }
+}
+printf("%d %d %s\n", web ? 1 : 0, ep.ssh_server?.enabled ? 1 : 0, share);
+UCODE
+    ) || return 1
+    set -- $flags
+    [ "$#" = 3 ] || return 1
+    TN_WEB=$1 TN_SSH=$2 TN_SHARE=$3 TN_HOSTS=$TN_PREV
+    export TN_EXPECT TN_WEB TN_SSH TN_SHARE TN_HOSTS TN_PREV
+}
+summary() {
+    case "$TN_SHARE" in off) label=全部关闭;; list) label=指定开放;; all) label=全部开放;; esac
+    w=关闭 h=关闭
+    if [ "$TN_WEB" = 1 ]; then w=开启; fi
+    if [ "$TN_SSH" = 1 ]; then h=开启; fi
+    set -- $TN_HOSTS
+    say "  本地访问  $label   指定名单 $# 台"
+    say "  网页管理（LuCI）$w    SSH $h"
+}
+access() {
+    case "$1" in
+        w1) TN_WEB=1;; w0) TN_WEB=0;; h1) TN_SSH=1;; h0) TN_SSH=0;;
+        all) TN_SHARE=all;;
+        off) TN_SHARE=off;;
+        list) [ -n "$TN_HOSTS" ] || { say '请先添加设备。'; return; }; TN_SHARE=list;;
+        show) numbered "$TN_HOSTS"; return;;
+        add)
+            ask '本地设备 IPv4，多项空格分隔，添加后切换到指定开放 > '
+            case "$answer" in *[!0-9.\ ]*) say '仅支持 IPv4 主机。'; return;; esac
+            set -- $answer
+            [ "$#" -gt 0 ] || return 0
+            TN_HOSTS="${TN_HOSTS:+$TN_HOSTS }$*"
+            TN_SHARE=list;;
+        del)
+            numbered "$TN_HOSTS"
+            ask '删除序号 [回车取消] > '
+            i=0 next= found=0
+            for addr in $TN_HOSTS; do
+                i=$((i+1))
+                if [ "$i" = "$answer" ]; then found=1; else next="${next:+$next }$addr"; fi
+            done
+            [ "$found" = 1 ] || { say '未删除。'; return; }
+            TN_HOSTS=$next
+            if [ -z "$next" ] && [ "$TN_SHARE" = list ]; then TN_SHARE=off; fi;;
+        clear) TN_HOSTS=; TN_SHARE=off;;
+    esac
+    TN_ACTION=$1; export TN_ACTION
+    say '拟应用的配置'
+    summary
+    numbered "$TN_HOSTS"
+    if [ "$TN_SHARE" = all ]; then say '注意，全部开放模式不受指定名单限制。'; fi
+    if [ "$TN_SSH" = 1 ]; then say '内置 SSH 要求专用服务以 root 运行，请核对 SSH 策略。'; fi
+    lan_params || return
+    set -- --lan-network "$lan"
+    if [ -n "$ip" ]; then set -- "$@" --router-ip "$ip"; fi
+    sh "$tmp/r" --check "$@" || return 1
+    confirm '确认以上权限及名单变更并重启专用服务？远程连接可能中断。' || return
+    sh "$tmp/r" "$@"
+}
+submenu() {
+    ready || return
+    while :; do
+        say '  ─────────────────────────────────────'
+        case "$1" in
+            2)
+                say '  远端访问管理（本地 → 远端）'
+                menu_line 92 1 添加远端设备 84
+                menu_line 93 2 按序号删除远端设备 221
+                menu_line 96 3 查看远端设备名单 81
+                menu_line 91 4 清空远端设备名单 203;;
+            3|4)
+                load_access || { say '无法读取权限配置，请检查 hosts 名单和发布路由是否一致。'; return 1; }
+                summary
+                if [ "$1" = 3 ]; then
+                    say '  本地访问管理（远端 → 本地）'
+                    menu_line 93 1 开放全部本地设备 221
+                    menu_line 92 2 添加本地设备并指定开放 84
+                    menu_line 93 3 按序号删除指定设备 221
+                    menu_line 96 4 查看指定名单 81
+                    menu_line 94 5 关闭全部本地访问（保留名单） 111
+                    menu_line 92 6 恢复指定开放 84
+                    menu_line 91 7 清空指定名单并关闭本地访问 203
+                else
+                    say '  路由访问权限管理（仅通过 Tailscale）'
+                    menu_line 92 1 开启网页管理（LuCI） 84
+                    menu_line 93 2 关闭网页管理（LuCI） 221
+                    menu_line 92 3 开启内置SSH管理 84
+                    menu_line 93 4 关闭内置SSH管理 221
+                fi;;
+        esac
+        menu_line 90 0 返回主菜单 249
+        ask '  请选择 > '
+        case "$1:$answer" in
+            *:0) return 0;;
+            2:1) routes 2;; 2:2) routes 3;; 2:3) routes 4;; 2:4) routes 7;;
+            3:1) access all;; 3:2) access add;; 3:3) access del;; 3:4) access show;;
+            3:5) access off;; 3:6) access list;; 3:7) access clear;;
+            4:1) access w1;; 4:2) access w0;; 4:3) access h1;; 4:4) access h0;;
+            *) say '请输入菜单数字。';;
+        esac || say '操作未完成。'
+    done
 }
 numbered() {
     if [ -z "$1" ]; then say '  （空）'; return; fi
@@ -127,26 +237,26 @@ draw_menu() {
         fi
     fi
     if [ "$color" = 1 ]; then
-        printf '\n  \033[1;36miStoreOS  /  Tailscale 网关\033[0m    \033[1;%sm%s\033[0m\n' "$tone" "$state"
+        printf '\n  \033[1;36msing-box  /  Tailscale 组网管理\033[0m    \033[1;%sm%s\033[0m\n' "$tone" "$state"
     else
-        printf '\n  iStoreOS  /  Tailscale 网关    %s\n' "$state"
+        printf '\n  sing-box  /  Tailscale 组网管理    %s\n' "$state"
     fi
     say '  ─────────────────────────────────────'
+    if [ -f "$base/config.json" ] && load_access; then
+        say "  组网节点  $(get_field '@.endpoints[0].hostname')"
+        count=0
+        if [ -d "$base/site-route-backup" ]; then
+            set -- $(get_field '@.route.rules[0].ip_cidr[*]')
+            count=$#
+        fi
+        say "  远端访问  $count 项"
+        summary
+    fi
     menu_line 96 1 "$setup" 81
-    say ''
-    menu_line 92 2 '添加远端设备' 84
-    say ''
-    menu_line 93 3 '按序号删除设备' 221
-    say ''
-    menu_line 95 4 '查看设备名单' 213
-    say ''
-    menu_line 94 5 '启用远程管理' 111
-    say ''
-    menu_line 33 6 '撤销远程管理' 215
-    say ''
-    menu_line 91 7 '撤销全部名单' 203
-    say ''
-    menu_line 36 8 '查看服务状态' 45
+    menu_line 92 2 远端访问管理 84
+    menu_line 93 3 本地访问管理 221
+    menu_line 95 4 路由访问权限管理 213
+    menu_line 36 5 查看服务状态 45
     say '  ─────────────────────────────────────'
     menu_line 90 0 '退出' 249
     say ''
@@ -158,14 +268,13 @@ main() {
     say '变更会重启专用服务，远程连接可能中断。'
     while :; do
         draw_menu
-        ask '  请选择 [0-8] > '
+        ask '  请选择 [0-5] > '
         case "$answer" in
             1) install_gateway;;
-            2|3|4|7) routes "$answer";;
-            5|6) remote "$answer";;
-            8) if ready; then
+            2|3|4) submenu "$answer";;
+            5) if ready; then
                    "$init" status
-                   if [ -d "$base/native-access-backup" ]; then say '检测到远程管理配置备份。'; fi
+                   say "  发布路由  $(get_field '@.endpoints[0].advertise_routes[*]')"
                    nft list chain inet istoreos_tailnet_http transparent
                fi;;
             0) exit 0;;
@@ -1167,7 +1276,7 @@ while [ "$#" -gt 0 ]; do
         -h|--help)
             printf 'Usage: sh %s [--check | --rollback] [--lan-network NAME] [--router-ip IP]\n' "$0"
             printf '%s\n' 'Uses the existing dedicated sing-box node for LuCI, built-in Tailscale SSH and LAN routes.'
-            printf '%s\n' 'No arguments: apply. --check: validate only. --rollback: restore initial configuration.'
+            printf '%s\n' 'No arguments: enable all on unmanaged gateways only. --check: validate only. --rollback: restore initial configuration.'
             printf '%s\n' 'Default LAN network: lan; auto-detect IPv4 address and prefix; use --router-ip if ambiguous.'
             printf '%s\n' 'No packages are installed and no package feeds are changed.'
             printf '%s\n' 'The dedicated gateway runs as root to support SSH policy mappings to the root account.'
@@ -1372,6 +1481,10 @@ cleanup() {
     result=$?
     trap - EXIT HUP INT TERM
     if [ "$recover" -eq 1 ]; then
+        if [ -d "$work/site-old" ]; then
+            if [ -d "$site" ]; then mv "$site" "$work/site-failed" || exit 1; fi
+            mv "$work/site-old" "$site" || exit 1
+        fi
         # Restore the backup bookkeeping as well as the live service.
         if [ "$backup_installed" -eq 1 ]; then
             mv "$backup" "$work/new-backup" || { printf '%s\n' 'Cannot recover backup directory.' >&2; exit 1; }
@@ -1401,10 +1514,16 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-if [ -e "$base/site-route-backup" ] || [ -L "$base/site-route-backup" ]; then
-    die 'Save the list with istoreos-tailnet-site-route.sh --show, then run that script with --rollback first.'
+site=$base/site-route-backup
+plain=$config
+[ ! -L "$site" ] || die 'Unsafe site backup.'
+if [ -e "$site" ]; then
+    for f in before.json after.json before.nft after.nft; do
+        [ -f "$site/$f" ] && [ ! -L "$site/$f" ] || die 'Invalid site snapshot.'
+    done
+    cmp -s "$config" "$site/after.json" && cmp -s "$base/istoreos-web.nft" "$site/after.nft" || die 'Site configuration changed.'
+    plain=$site/before.json
 fi
-
 bin=$(sed -n "s@^[[:space:]]*procd_set_param command '\\(/[^']*\\)' run -c '$config'\$@\\1@p" "$init" | sort -u)
 case "$bin" in /*) ;; *) die 'Cannot identify the dedicated sing-box binary.' ;; esac
 case "$bin" in *[!a-zA-Z0-9_./-]*) die 'Unsupported or ambiguous binary path in dedicated init script.' ;; esac
@@ -1417,10 +1536,17 @@ if [ -L "$backup" ] || { [ -e "$backup" ] && [ ! -d "$backup" ]; }; then
     die 'Unsafe backup path (not a real directory).'
 fi
 if [ -d "$backup" ]; then
+    if [ -z "${TN_EXPECT:-}" ] && { [ "$mode" != rollback ] || [ -s "$backup/hosts" ]; }; then
+        die '已有托管权限，请使用 tailnet.sh 分项管理，以免重置权限或丢失名单。'
+    fi
+    [ ! -L "$backup/hosts" ] || die 'Unsafe hosts path.'
+    if [ -e "$backup/managed-v3" ]; then
+        [ -f "$backup/hosts" ] || die '缺少已保存的本地名单，操作停止。'
+    fi
     for f in config.before config.after init.before init.after state-owner; do
         [ -f "$backup/$f" ] && [ ! -L "$backup/$f" ] || die "Invalid backup file: $f"
     done
-    if ! cmp -s "$backup/config.after" "$config" || ! cmp -s "$backup/init.after" "$init"; then
+    if ! cmp -s "$backup/config.after" "$plain" || ! cmp -s "$backup/init.after" "$init"; then
         die "The gateway has changed since this script ran. Inspect $backup before continuing."
     fi
 elif [ "$mode" = rollback ]; then
@@ -1440,7 +1566,21 @@ current_owner=$(state_metadata owner) || die 'Cannot determine current state own
 printf '%s\n' "$current_owner" | grep -Eq '^[0-9]+:[0-9]+$' || die 'Invalid state owner.'
 printf '%s\n' "$current_owner" >"$work/state-owner"
 
-if [ "$mode" = rollback ]; then
+cp -p "$plain" "$work/plain"
+web=${TN_WEB:-1}
+ssh=${TN_SSH:-1}
+share=${TN_SHARE:-all}
+hosts=${TN_HOSTS:-}
+case "$web$ssh" in 00|01|10|11) ;; *) die 'Invalid permissions.';; esac
+case "$share" in off|all) ;; list) [ -n "$hosts" ] || die 'Empty list.';; *) die 'Invalid mode.';; esac
+if [ -n "${TN_EXPECT:-}" ]; then
+    [ ! -e "$legacy" ] || [ -d "$backup" ] || die '请先核对旧版远程访问配置，避免覆盖旧权限。'
+    [ "$(sha256sum "$config")" = "$TN_EXPECT" ] || die '配置已变化，请重试。'
+    [ "$(cat "$backup/hosts" 2>/dev/null || true)" = "${TN_PREV:-}" ] || die '名单已变化，请重试。'
+fi
+if [ "$mode" = rollback ] || { [ "$web$ssh$share" = 00off ] && [ -z "$hosts" ]; }; then
+    [ -d "$backup" ] || exit 0
+    if [ "$mode" != check ]; then mode=rollback; fi
     cp -p "$backup/config.before" "$work/config.after"
     cp -p "$backup/init.before" "$work/init.after"
     target_owner=$(cat "$backup/state-owner")
@@ -1462,17 +1602,33 @@ else
     local_addresses=$(printf '%s\n' "$all_addresses" | awk 'NF == 2 { sub(/\/.*/, "", $2); print $2 }' | sort -u)
     printf 'LAN network: %s; device: %s; address: %s\n' "$lan_network" "$lan_device" "$lan_address"
     virtual_ip=$(uci -q get dhcp.istoreos_tailnet_http.ip || true)
-    web_targets=$(detect_luci "${lan_address%/*}") ||
-        die 'Could not uniquely identify the LuCI HTTP or HTTPS listener.'
-    [ -n "$web_targets" ] || die 'No matching LuCI listener was found in the running uhttpd service.'
-    config_source=$work/config.before
+    web_targets=
+    if [ "$web" = 1 ]; then
+        if [ "${TN_ACTION:-}" != w1 ] && [ -d "$backup" ]; then
+            web_targets=$(ucode - "$plain" <<'UCODE'
+import { readfile } from "fs";
+const c = json(readfile(ARGV[0]));
+for (let i = length(c.route.rules) - 1; i >= 0; i--) {
+    let rule = c.route.rules[i];
+    if (rule.outbound == "istoreos-tailnet-luci")
+        printf("%d %s %d\n", rule.port[0], rule.override_address, rule.override_port);
+}
+UCODE
+            ) || die 'Cannot read current LuCI rules.'
+        else
+            web_targets=$(detect_luci "${lan_address%/*}") ||
+                die 'Could not uniquely identify the LuCI HTTP or HTTPS listener.'
+        fi
+        [ -n "$web_targets" ] || die 'No matching LuCI listener was found in the running uhttpd service.'
+    fi
+    config_source=$work/plain
     init_source=$work/init.before
     if [ -d "$backup" ]; then
         config_source=$backup/config.before
         init_source=$backup/init.before
     fi
 
-    ucode - "$config_source" "$legacy" "$lan_address" "$local_addresses" "$lan_device" "$virtual_ip" "$web_targets" <<'UCODE' >"$work/config.after"
+    ucode - "$config_source" "$legacy" "$lan_address" "$local_addresses" "$lan_device" "$virtual_ip" "$web_targets" "$share" "$hosts" "$ssh" "$plain" <<'UCODE' >"$work/config.after"
 import { readfile, stat } from "fs";
 
 function fail(message) {
@@ -1527,7 +1683,7 @@ const lan = range(ARGV[2]);
 if (lan.prefix < 1 || lan.prefix > 30)
     fail("Select a usable LAN IPv4 subnet.");
 const conflicts = ["0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3"];
-if (ARGV[5])
+if (length(ARGV[5]))
     push(conflicts, ARGV[5] + "/32");
 for (let dns in (config.dns?.servers ?? []))
     if (dns.type == "fakeip" && dns.inet4_range)
@@ -1538,21 +1694,41 @@ for (let prefix in conflicts) {
         fail("The LAN subnet conflicts with " + prefix + ".");
 }
 const cidr = formatIP(lan.first) + "/" + lan.prefix;
+const current = json(readfile(ARGV[10]));
+const previous = current.endpoints[0].advertise_routes ?? [];
+if (ARGV[7] != "off" && length(previous)) {
+    for (let out in current.outbounds)
+        if (out.tag == direct && (out.bind_interface != ARGV[4] || out.inet4_bind_address != split(ARGV[2], "/")[0]))
+            fail("LAN 接口或地址已变化，请先关闭本地访问再切换。");
+    if (ARGV[7] == "all" && !match(previous[0], /\/32$/) && previous[0] != cidr)
+        fail("共享网段已变化，请先关闭本地访问再切换。");
+}
 if (length(endpoint.advertise_routes) && join(",", endpoint.advertise_routes) != cidr)
     fail("The existing advertised routes differ from the selected LAN subnet.");
 const local = map(split(ARGV[3], "\n"), (address) => address + "/32");
 push(local, formatIP(lan.first) + "/32", formatIP(lan.last) + "/32");
 
-endpoint.advertise_routes = [cidr];
-endpoint.ssh_server = {enabled: true, disable_sftp: true, disable_forwarding: true};
-push(config.outbounds, {type: "direct", tag: direct, domain_resolver: endpoint.domain_resolver,
+let targets = [];
+if (ARGV[7] == "list") for (let ip in split(ARGV[8], " ")) {
+    let host = range(ip + "/32");
+    if (formatIP(host.first) != ip || host.first <= lan.first || host.first >= lan.last ||
+        length(filter(local, item => item == ip + "/32")) || length(filter(targets, item => item == ip + "/32")))
+        fail("无效、重复或属于路由器的本地地址 " + ip);
+    push(targets, ip + "/32");
+}
+if (ARGV[7] == "all") targets = [cidr];
+if (ARGV[7] == "off") targets = [];
+endpoint.advertise_routes = targets;
+if (ARGV[9] == "1") endpoint.ssh_server = {enabled: true, disable_sftp: true, disable_forwarding: true};
+if (length(targets))
+    push(config.outbounds, {type: "direct", tag: direct, domain_resolver: endpoint.domain_resolver,
     bind_interface: ARGV[4], inet4_bind_address: split(ARGV[2], "/")[0]});
-push(config.outbounds, {type: "direct", tag: luci, domain_resolver: endpoint.domain_resolver});
-unshift(config.route.rules,
+if (length(ARGV[6])) push(config.outbounds, {type: "direct", tag: luci, domain_resolver: endpoint.domain_resolver});
+unshift(config.route.rules, {inbound: ["ts-ep"], action: "reject"});
+if (length(targets)) unshift(config.route.rules,
     {inbound: ["ts-ep"], ip_cidr: local, action: "reject"},
-    {inbound: ["ts-ep"], network: ["tcp", "udp"], ip_cidr: [cidr], action: "route", outbound: direct},
-    {inbound: ["ts-ep"], action: "reject"});
-for (let line in split(ARGV[6], "\n")) {
+    {inbound: ["ts-ep"], network: ["tcp", "udp"], ip_cidr: targets, action: "route", outbound: direct});
+if (length(ARGV[6])) for (let line in split(ARGV[6], "\n")) {
     const target = split(line, " ");
     const front = int(target[0], 10), host = target[1], back = int(target[2], 10);
     unshift(config.route.rules, {
@@ -1562,9 +1738,10 @@ for (let line in split(ARGV[6], "\n")) {
     warn(sprintf("LuCI TCP %d -> %s port %d\n", front, host, back));
 }
 printf("%.J\n", config);
-warn("Advertise LAN: " + cidr + "\n");
+warn("Advertise LAN: " + join(", ", targets) + "\n");
 UCODE
 
+    if [ "$ssh" = 1 ]; then
     # The transparent gateway can launch through ujail or directly. Its
     # unprivileged ujail profile cannot start shells as the Tailnet-mapped user.
     # Use the known direct command as root and retain the gateway's network setup.
@@ -1600,20 +1777,36 @@ UCODE
         END { if (instances != 1 || direct != 1 || jailed > 1 || closed != 1 || active) exit 1 }
     ' "$init_source" >"$work/init.after" || die 'Unrecognized dedicated gateway init script.'
     target_owner=0:0
+    else
+        cp -p "$init_source" "$work/init.after"
+        target_owner=$current_owner
+        if [ -d "$backup" ]; then target_owner=$(cat "$backup/state-owner"); fi
+        printf '%s\n' "$target_owner" | grep -Eq '^[0-9]+:[0-9]+$' || die 'Invalid owner.'
+    fi
 fi
 
+cp -p "$work/config.after" "$work/clean"
+if [ -d "$site" ]; then
+    cp -Rp "$site" "$work/site-new"
+    cp -p "$work/clean" "$work/site-new/before.json"
+    ucode - "$work/clean" "$config" <<'UCODE' >"$work/config.after"
+import { readfile } from "fs";
+let c = json(readfile(ARGV[0]));
+let rule = json(readfile(ARGV[1])).route.rules[0];
+if (rule.inbound[0] != "tailnet-transparent" || rule.outbound != "ts-ep" || !length(rule.ip_cidr)) exit(1);
+c.endpoints[0].accept_routes = true;
+unshift(c.route.rules, rule);
+printf("%.J\n", c);
+UCODE
+    cp -p "$work/config.after" "$work/site-new/after.json"
+fi
 "$bin" check -c "$work/config.after"
 sh -n "$work/init.after"
 verify_state || die 'The dedicated state directory contains an unsupported file or link.'
 if [ "$mode" = check ]; then
-    printf '%s\n' 'Candidate configuration passed. Built-in SSH uses Tailnet policy and the root-capable dedicated gateway.'
+    printf '%s\n' 'Candidate configuration passed.'
     exit 0
 fi
-if cmp -s "$work/config.before" "$work/config.after" && cmp -s "$work/init.before" "$work/init.after"; then
-    printf '%s\n' 'LuCI, built-in Tailscale SSH and the LAN route are already configured.'
-    exit 0
-fi
-
 # Stage the init file next to its destination before replacing it.
 install_init() {
     tmp=$(mktemp /etc/init.d/.sing-box-tailnet.XXXXXX) || return 1
@@ -1624,10 +1817,19 @@ install_init() {
 
 # Prepare the entire next rollback record before changing the running service.
 if [ "$mode" != rollback ]; then
+    if [ -d "$backup" ] && [ "$hosts" = "${TN_PREV:-}" ] &&
+        cmp -s "$work/config.before" "$work/config.after" && cmp -s "$work/init.before" "$work/init.after"; then
+        echo '权限和名单未变化，无需重启。'
+        exit 0
+    fi
     mkdir "$work/new-backup"
+    : >"$work/new-backup/managed-v3"
     if [ -d "$backup" ]; then baseline=$backup; else baseline=$work; fi
-    cp -p "$baseline/config.before" "$baseline/init.before" "$baseline/state-owner" "$work/new-backup/"
-    cp -p "$work/config.after" "$work/init.after" "$work/new-backup/"
+    cp -p "$baseline/init.before" "$baseline/state-owner" "$work/new-backup/"
+    cp -p "$config_source" "$work/new-backup/config.before"
+    printf '%s\n' "$hosts" >"$work/new-backup/hosts"
+    cp -p "$work/clean" "$work/new-backup/config.after"
+    cp -p "$work/init.after" "$work/new-backup/"
 fi
 
 recover=1
@@ -1646,17 +1848,14 @@ if [ "$mode" != rollback ]; then
     mv "$work/new-backup" "$backup"
     backup_installed=1
 fi
+if [ -d "$work/site-new" ]; then
+    mv "$site" "$work/site-old"
+    mv "$work/site-new" "$site"
+fi
 recover=0
 printf '%s\n' 'Dedicated gateway process is running; remote reachability still requires client-side verification.'
 
-if [ "$mode" = rollback ]; then
-    printf '%s\n' 'Restored the previous sing-box gateway settings and service account.'
-else
-    printf '%s\n' 'LuCI is available through this node’s MagicDNS name, subject to Tailnet policy.'
-    printf '%s\n' 'Built-in Tailscale SSH is configured. Root login requires a matching Tailnet SSH rule.'
-    printf '%s\n' 'Approve the advertised subnet in the Tailscale admin console; verify access/SSH policies.'
-    printf '%s\n' 'The Tailscale device Web UI (5252) is unavailable on this sing-box endpoint.'
-fi
+echo '权限已更新。请核对 Tailscale 路由审批、访问策略和 SSH 授权。'
 TAILNET_END_r
 cat > "$tmp/s" <<'TAILNET_END_s' || exit 1
 #!/bin/sh
